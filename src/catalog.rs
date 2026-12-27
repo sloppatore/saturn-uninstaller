@@ -399,24 +399,70 @@ fn recover_executable_location(app: &mut App) {
     let Some(directory) = installer.or_else(|| icon_folder(&app.icon).and_then(lookup)) else {
         return;
     };
-    let names = [Some(app.name.as_str()), versionless_name(app)].map(|name| name.map(name_key));
-    let named_parent = directory.ancestors().find(|ancestor| {
-        let Some(leaf) = ancestor
-            .file_name()
-            .and_then(|leaf| leaf.to_str())
-            .filter(|leaf| name_component(leaf))
-        else {
-            return false;
-        };
-        let leaf = name_key(leaf);
-        leaf.chars().count() >= 4
-            && names.iter().flatten().any(|name| name == &leaf)
-            && lookup(ancestor).is_some()
-    });
+    let names = [
+        Some(app.name.as_str()),
+        (!app.key.is_empty()).then_some(app.key.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|name| !name.is_empty())
+    .collect::<Vec<_>>();
+    let boundaries = [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramData",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .flat_map(|root| {
+        let root = PathBuf::from(root);
+        [path_key(&root), path_key(&root.join("Programs"))]
+    })
+    .collect::<Vec<_>>();
+    let named_parent = directory
+        .ancestors()
+        .take_while(|ancestor| !boundaries.contains(&path_key(ancestor)))
+        .filter(|ancestor| lookup(ancestor).is_some())
+        .find(|ancestor| {
+            ancestor
+                .file_name()
+                .and_then(|leaf| leaf.to_str())
+                .filter(|leaf| name_component(leaf))
+                .is_some_and(|leaf| names.iter().any(|name| location_name_matches(name, leaf)))
+        });
     app.location = named_parent
         .unwrap_or(&directory)
         .to_string_lossy()
         .into_owned();
+}
+
+fn location_name_matches(product: &str, directory: &str) -> bool {
+    if directory.is_empty() || product.is_empty() {
+        return false;
+    }
+    if product.to_lowercase().contains(&directory.to_lowercase()) {
+        return true;
+    }
+    let product = product.encode_utf16().collect::<Vec<_>>();
+    let directory = directory.encode_utf16().collect::<Vec<_>>();
+    let longest = product.len().max(directory.len());
+    let mut previous = (0..=directory.len()).collect::<Vec<_>>();
+    let mut current = vec![0; directory.len() + 1];
+    for (row, left) in product.iter().enumerate() {
+        current[0] = row + 1;
+        for (column, right) in directory.iter().enumerate() {
+            let replacement = previous[column] + usize::from(left != right);
+            current[column + 1] = replacement
+                .min(previous[column + 1] + 1)
+                .min(current[column] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    let distance = previous[directory.len()];
+    let percent = 100.0f32 * (longest - distance) as f32 / longest as f32;
+    percent as u32 >= 40
 }
 
 pub fn desktop() -> Vec<App> {
@@ -972,6 +1018,17 @@ mod tests {
         recover_executable_location(&mut app);
         assert_eq!(Path::new(&app.location), product);
         assert!(!app.declared_location);
+        app.name = "Example Product Enterprise".into();
+        app.version.clear();
+        app.location.clear();
+        recover_executable_location(&mut app);
+        assert_eq!(Path::new(&app.location), product);
+
+        assert!(location_name_matches("abcde", "abxxx"));
+        assert!(!location_name_matches("abcde", "axxxx"));
+        assert!(location_name_matches("😀abc", "😀axy"));
+        assert!(location_name_matches("Git", "Git"));
+        assert!(!location_name_matches("", "Example Product"));
         app.name = "Example Browser Web App".into();
         app.location.clear();
         app.command = format!("\"{}\" --uninstall-app-id=test", exe.display());
@@ -982,6 +1039,84 @@ mod tests {
         for dir in [support, product, fixture] {
             std::fs::remove_dir(dir).unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires a writable user registry for a volatile catalog fixture"]
+    fn registered_catalog_recovers_a_product_folder_from_its_uninstaller() {
+        let parent = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(ROOT, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)
+            .unwrap();
+        let key_name = format!("SlopCleaner-location-probe-{}", std::process::id());
+        let (key, disposition) = parent
+            .create_subkey_with_options_flags(&key_name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        assert!(matches!(disposition, REG_CREATED_NEW_KEY));
+        let root = std::env::temp_dir().join(&key_name);
+        std::fs::create_dir(&root).unwrap();
+        let product = root.join("Example Product");
+        let helper = product.join("Support");
+        std::fs::create_dir_all(&helper).unwrap();
+        let exe = helper.join("uninstall.exe");
+        std::fs::write(&exe, "").unwrap();
+        struct Fixture<'a> {
+            registry: &'a RegKey,
+            key: &'a str,
+            root: &'a Path,
+            product: &'a Path,
+            helper: &'a Path,
+            exe: &'a Path,
+        }
+        impl Drop for Fixture<'_> {
+            fn drop(&mut self) {
+                let _ = self.registry.delete_subkey(self.key);
+                let _ = std::fs::remove_file(self.exe);
+                for path in [self.helper, self.product, self.root] {
+                    let _ = std::fs::remove_dir(path);
+                }
+            }
+        }
+        let _owned = Fixture {
+            registry: &parent,
+            key: &key_name,
+            root: &root,
+            product: &product,
+            helper: &helper,
+            exe: &exe,
+        };
+        key.set_value("DisplayName", &"Example Product Enterprise")
+            .unwrap();
+        key.set_value(
+            "UninstallString",
+            &format!("\"{}\" /uninstall", exe.display()),
+        )
+        .unwrap();
+        key.set_value("InstallLocation", &root.join("missing").to_str().unwrap())
+            .unwrap();
+        let find = || {
+            desktop()
+                .into_iter()
+                .find(|app| app.user && app.key == key_name)
+                .unwrap()
+        };
+        let recovered = find();
+        assert_eq!(Path::new(&recovered.location), product);
+        assert!(!recovered.declared_location);
+        assert!(recovered.registration_matches(false));
+
+        key.set_value(
+            "UninstallString",
+            &format!("\"{}\" --uninstall-app-id=test", exe.display()),
+        )
+        .unwrap();
+        assert!(find().location.is_empty());
+        assert!(!recovered.registration_matches(false));
+
+        key.set_value("InstallLocation", &product.to_str().unwrap())
+            .unwrap();
+        let registered = find();
+        assert_eq!(Path::new(&registered.location), product);
+        assert!(registered.declared_location);
     }
 
     #[test]
