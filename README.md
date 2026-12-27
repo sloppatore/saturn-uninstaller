@@ -4,7 +4,7 @@
 
 A native Windows uninstaller written in Rust. Search desktop and Microsoft Store apps, export an inventory and review possible leftovers.
 
-![SlopCleaner showing filtered desktop applications](assets/preview.png)
+![SlopCleaner showing Microsoft Store apps in dark mode](assets/preview.png)
 
 ## Download
 
