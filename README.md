@@ -8,7 +8,7 @@ A native Windows uninstaller written in Rust. Search desktop and Microsoft Store
 
 ## Download
 
-Get the portable **SlopCleaner.exe** for 64-bit Windows 10 and 11 from the [latest release](https://github.com/sloppatore/slopcleaner/releases/latest). Open it directly from the download folder. Each release includes a source archive.
+Download [SlopCleaner.exe](https://github.com/sloppatore/slopcleaner/raw/refs/heads/main/build/SlopCleaner.exe) for 64-bit Windows 10 and 11 and run it directly.
 
 ## Using the app
 
