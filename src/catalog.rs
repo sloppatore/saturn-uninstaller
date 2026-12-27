@@ -19,6 +19,9 @@ use windows_sys::Win32::{
 use winreg::{enums::*, RegKey};
 
 const ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+pub(crate) const MSI_USER_DATA: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData";
+pub(crate) const MSI_MACHINE_SID: &str = "S-1-5-18";
 const FILETIME_EPOCH: u64 = 116_444_736_000_000_000;
 
 #[derive(Clone, Default)]
@@ -37,6 +40,7 @@ pub struct App {
     pub source: String,
     pub site: String,
     pub key: String,
+    pub msi_sid: Option<String>,
     pub windows_installer: bool,
     pub user: bool,
     pub wow: bool,
@@ -47,6 +51,9 @@ pub struct App {
 }
 impl App {
     pub fn path(&self) -> String {
+        if let Some((sid, packed)) = self.msi_sid.as_deref().zip(packed_product_code(&self.key)) {
+            return format!(r"{MSI_USER_DATA}\{sid}\Products\{packed}");
+        }
         format!(r"{}\{}", ROOT, self.key)
     }
     pub fn hive(&self) -> RegKey {
@@ -86,8 +93,13 @@ impl App {
                 "Invalid registry key.",
             ));
         }
-        self.hive()
-            .open_subkey_with_flags(self.path(), KEY_READ | self.view())
+        let entry = self
+            .hive()
+            .open_subkey_with_flags(self.path(), KEY_READ | self.view())?;
+        if self.msi_sid.is_some() {
+            return entry.open_subkey_with_flags("InstallProperties", KEY_READ);
+        }
+        Ok(entry)
     }
     pub fn registration_absent(&self) -> bool {
         self.registration()
@@ -95,7 +107,7 @@ impl App {
     }
     pub fn registration_matches(&self, modify: bool) -> bool {
         self.registration().is_ok_and(|key| {
-            let windows_installer = flag(&key, "WindowsInstaller");
+            let windows_installer = self.msi_sid.is_some() || flag(&key, "WindowsInstaller");
             let (command, modify_path) = installer_commands(&key, &self.key, windows_installer);
             value(&key, "DisplayName") == self.name
                 && command == self.command
@@ -107,10 +119,13 @@ impl App {
         if !self.current() {
             return Err(io::Error::other("Registration changed. Refresh first."));
         }
-        let root = self
-            .hive()
-            .open_subkey_with_flags(ROOT, KEY_READ | KEY_WRITE | self.view())?;
-        root.delete_subkey_all(&self.key)
+        let path = self.path();
+        let (parent, name) = path
+            .rsplit_once('\\')
+            .ok_or_else(|| io::Error::other("Invalid registration path."))?;
+        self.hive()
+            .open_subkey_with_flags(parent, KEY_READ | KEY_WRITE | self.view())?
+            .delete_subkey_all(name)
     }
 }
 pub(crate) fn msi_product_groups(product: &str) -> Option<[&str; 5]> {
@@ -124,6 +139,91 @@ pub(crate) fn msi_product_groups(product: &str) -> Option<[&str; 5]> {
         }
     }
     parts.next().is_none().then_some(groups)
+}
+
+pub(crate) fn packed_product_code(product: &str) -> Option<String> {
+    let groups = msi_product_groups(product)?;
+    let mut packed = String::with_capacity(32);
+    for group in &groups[..3] {
+        packed.extend(group.chars().rev());
+    }
+    for group in &groups[3..] {
+        for pair in group.as_bytes().chunks_exact(2) {
+            packed.push(char::from(pair[1]));
+            packed.push(char::from(pair[0]));
+        }
+    }
+    packed.make_ascii_uppercase();
+    Some(packed)
+}
+
+pub(crate) fn current_user_sid() -> Option<String> {
+    use std::{mem::size_of, ptr::null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::{
+        Security::{
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY,
+            TOKEN_USER,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut bytes = 0;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut bytes);
+        let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        let valid = bytes >= size_of::<TOKEN_USER>() as u32
+            && GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                bytes,
+                &mut bytes,
+            ) != 0;
+        CloseHandle(token);
+        if !valid {
+            return None;
+        }
+        let mut sid = null_mut();
+        if ConvertSidToStringSidW((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut sid) == 0 {
+            return None;
+        }
+        let mut len = 0;
+        while *sid.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, len));
+        LocalFree(sid.cast());
+        Some(text)
+    }
+}
+
+fn unpacked_product_code(packed: &str) -> Option<String> {
+    if packed.len() != 32 || !packed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let reverse = |group: &str| group.chars().rev().collect::<String>();
+    let swaps = |group: &str| {
+        group
+            .as_bytes()
+            .chunks_exact(2)
+            .flat_map(|pair| [char::from(pair[1]), char::from(pair[0])])
+            .collect::<String>()
+    };
+    Some(
+        format!(
+            "{{{}-{}-{}-{}-{}}}",
+            reverse(&packed[..8]),
+            reverse(&packed[8..12]),
+            reverse(&packed[12..16]),
+            swaps(&packed[16..20]),
+            swaps(&packed[20..]),
+        )
+        .to_ascii_uppercase(),
+    )
 }
 
 fn installer_commands(key: &RegKey, product: &str, windows_installer: bool) -> (String, String) {
@@ -209,95 +309,194 @@ pub(crate) fn executable_parents(app: &App) -> [Option<&Path>; 2] {
     [installer, icon_folder(&app.icon)]
 }
 
+fn desktop_entry(k: &RegKey, mut entry: App) -> Option<App> {
+    let name = value(k, "DisplayName");
+    let windows_installer = entry.msi_sid.is_some() || flag(k, "WindowsInstaller");
+    let (command, modify) = installer_commands(k, &entry.key, windows_installer);
+    if name.trim().is_empty()
+        || flag(k, "SystemComponent")
+        || !value(k, "ParentKeyName").is_empty()
+        || command.is_empty()
+    {
+        return None;
+    }
+    entry = App {
+        windows_installer,
+        name,
+        command,
+        publisher: value(k, "Publisher"),
+        version: value(k, "DisplayVersion"),
+        size: estimated_bytes(k.get_value::<u32, _>("EstimatedSize").unwrap_or_default()),
+        date: value(k, "InstallDate"),
+        location: value(k, "InstallLocation").trim_matches('"').into(),
+        source: value(k, "InstallSource"),
+        icon: value(k, "DisplayIcon"),
+        site: value(k, "URLInfoAbout"),
+        modify,
+        ..entry
+    };
+    entry.declared_location = !entry.location.is_empty();
+    if let Ok(info) = k.query_info() {
+        entry.revision = filetime_seconds(
+            (u64::from(info.last_write_time.dwHighDateTime) << 32)
+                | u64::from(info.last_write_time.dwLowDateTime),
+        );
+        if entry.date.is_empty() {
+            let t = info.get_last_write_time_system();
+            entry.date = format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay);
+        }
+    }
+    recover_executable_location(&mut entry);
+    Some(entry)
+}
+
+fn recover_executable_location(app: &mut App) {
+    let has_location = local_real_directory(Path::new(&app.location));
+    if has_location && !app.icon.is_empty() {
+        return;
+    }
+    let system = std::env::var_os("SystemRoot").map(|root| path_key(Path::new(&root)));
+    let lookup = |directory: &Path| {
+        if !local_real_directory(directory) {
+            return None;
+        }
+        let canonical = directory.canonicalize().ok()?;
+        let canonical = canonical.to_str()?;
+        let path = Path::new(canonical.strip_prefix(r"\\?\").unwrap_or(canonical));
+        if !local_real_directory(path)
+            || path.parent().and_then(Path::parent).is_none()
+            || system
+                .as_ref()
+                .is_some_and(|system| contains_directory(system, &path_key(path)))
+        {
+            return None;
+        }
+        Some(path.to_owned())
+    };
+    let command = crate::actions::split_command(&app.command).ok();
+    let installer = command.and_then(|(exe, _)| {
+        let file = Path::new(exe);
+        file.is_file().then_some(file)?.parent().and_then(lookup)
+    });
+    if app.icon.is_empty() && installer.is_some() {
+        if let Some((exe, _)) = command {
+            app.icon = exe.to_owned();
+        }
+    }
+    if has_location {
+        return;
+    }
+    app.declared_location = false;
+    app.location.clear();
+    if command.is_some_and(|(_, args)| {
+        args.split_ascii_whitespace().any(|arg| {
+            arg.trim_start_matches('"')
+                .starts_with("--uninstall-app-id=")
+        })
+    }) {
+        return;
+    }
+    let Some(directory) = installer.or_else(|| icon_folder(&app.icon).and_then(lookup)) else {
+        return;
+    };
+    let names = [Some(app.name.as_str()), versionless_name(app)].map(|name| name.map(name_key));
+    let named_parent = directory.ancestors().find(|ancestor| {
+        let Some(leaf) = ancestor
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            .filter(|leaf| name_component(leaf))
+        else {
+            return false;
+        };
+        let leaf = name_key(leaf);
+        leaf.chars().count() >= 4
+            && names.iter().flatten().any(|name| name == &leaf)
+            && lookup(ancestor).is_some()
+    });
+    app.location = named_parent
+        .unwrap_or(&directory)
+        .to_string_lossy()
+        .into_owned();
+}
+
 pub fn desktop() -> Vec<App> {
     let mut apps = Vec::new();
     for (user, wow) in [(false, false), (false, true), (true, false)] {
-        let mut entry = App {
+        let registration = App {
             user,
             wow,
             ..App::default()
         };
-        let Ok(root) = entry
+        let Ok(root) = registration
             .hive()
-            .open_subkey_with_flags(ROOT, KEY_READ | entry.view())
+            .open_subkey_with_flags(ROOT, KEY_READ | registration.view())
         else {
             continue;
         };
         for key in root.enum_keys().flatten() {
-            let Ok(k) = root.open_subkey_with_flags(&key, KEY_READ) else {
-                continue;
-            };
-            let name = value(&k, "DisplayName");
-            let windows_installer = flag(&k, "WindowsInstaller");
-            let (command, modify) = installer_commands(&k, &key, windows_installer);
-            if name.trim().is_empty()
-                || flag(&k, "SystemComponent")
-                || !value(&k, "ParentKeyName").is_empty()
-                || command.is_empty()
-            {
-                continue;
+            if let Ok(k) = root.open_subkey_with_flags(&key, KEY_READ) {
+                apps.extend(desktop_entry(
+                    &k,
+                    App {
+                        user,
+                        wow,
+                        key,
+                        ..App::default()
+                    },
+                ));
             }
-            entry = App {
-                user,
-                wow,
-                key,
-                windows_installer,
-                name,
-                command,
-                publisher: value(&k, "Publisher"),
-                version: value(&k, "DisplayVersion"),
-                size: estimated_bytes(k.get_value::<u32, _>("EstimatedSize").unwrap_or_default()),
-                date: value(&k, "InstallDate"),
-                location: value(&k, "InstallLocation").trim_matches('"').into(),
-                source: value(&k, "InstallSource"),
-                icon: value(&k, "DisplayIcon"),
-                site: value(&k, "URLInfoAbout"),
-                modify,
-                ..App::default()
-            };
-            entry.declared_location = !entry.location.is_empty();
-            if let Ok(info) = k.query_info() {
-                entry.revision = filetime_seconds(
-                    (u64::from(info.last_write_time.dwHighDateTime) << 32)
-                        | u64::from(info.last_write_time.dwLowDateTime),
-                );
-                if entry.date.is_empty() {
-                    let t = info.get_last_write_time_system();
-                    entry.date = format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay);
-                }
-            }
-            if entry.icon.is_empty() || entry.location.is_empty() {
-                if let Ok((exe, _)) = crate::actions::split_command(&entry.command) {
-                    let p = Path::new(exe);
-                    if p.is_absolute()
-                        && exe.as_bytes().get(1) == Some(&b':')
-                        && !exe.to_ascii_lowercase().contains("\\windows\\")
-                    {
-                        if entry.icon.is_empty() {
-                            entry.icon = exe.to_owned()
-                        }
-                        if entry.location.is_empty() {
-                            if let Some(dir) = p.parent() {
-                                entry.location = dir.to_string_lossy().into_owned()
-                            }
-                        }
-                    }
-                }
-            }
-            if entry.location.is_empty() {
-                if let Some(dir) = icon_folder(&entry.icon) {
-                    if dir.components().count() > 3
-                        && !dir.to_string_lossy().to_lowercase().contains("\\windows\\")
-                    {
-                        entry.location = dir.to_string_lossy().into_owned()
-                    }
-                }
-            }
-            apps.push(entry.clone());
         }
+    }
+
+    append_msi_entries(
+        &mut apps,
+        &RegKey::predef(HKEY_LOCAL_MACHINE),
+        MSI_MACHINE_SID,
+    );
+    if let Some(user) = current_user_sid() {
+        append_msi_entries(&mut apps, &RegKey::predef(HKEY_LOCAL_MACHINE), &user);
     }
     recover_locations_by_name(&mut apps);
     apps
+}
+
+fn append_msi_entries(apps: &mut Vec<App>, machine: &RegKey, sid: &str) {
+    let path = format!(r"{MSI_USER_DATA}\{sid}\Products");
+    let Ok(root) = machine.open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY) else {
+        return;
+    };
+    for packed in root.enum_keys().flatten() {
+        let Some(key) = unpacked_product_code(&packed) else {
+            continue;
+        };
+        if apps
+            .iter()
+            .any(|app| app.windows_installer && app.key.eq_ignore_ascii_case(&key))
+        {
+            continue;
+        }
+        let Ok(metadata) =
+            root.open_subkey_with_flags(format!(r"{packed}\InstallProperties"), KEY_READ)
+        else {
+            continue;
+        };
+        let Some(app) = desktop_entry(
+            &metadata,
+            App {
+                key,
+                msi_sid: Some(sid.to_owned()),
+                ..App::default()
+            },
+        ) else {
+            continue;
+        };
+        if !apps.iter().any(|existing| {
+            existing.name.eq_ignore_ascii_case(&app.name)
+                || existing.command.eq_ignore_ascii_case(&app.command)
+        }) {
+            apps.push(app);
+        }
+    }
 }
 
 pub(crate) fn name_key(name: &str) -> String {
@@ -735,6 +934,55 @@ pub fn desktop_size_jobs(apps: &[App]) -> Vec<DesktopSizeJob> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msi_catalog_unpacks_only_valid_product_keys() {
+        let packed = "76543210ba98fedc1032547698badcfe";
+        let product = unpacked_product_code(packed).unwrap();
+        assert_eq!(product, "{01234567-89AB-CDEF-0123-456789ABCDEF}");
+        assert_eq!(
+            packed_product_code(&product),
+            Some(packed.to_ascii_uppercase())
+        );
+        assert!(unpacked_product_code("76543210BA98FEDC1032547698BADCFG").is_none());
+        assert!(unpacked_product_code("12345678").is_none());
+    }
+
+    #[test]
+    fn executable_location_recovers_a_named_parent_and_skips_shared_web_hosts() {
+        let fixture =
+            std::env::temp_dir().join(format!("SlopCleaner-location-host-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let product = fixture.join("Example Product");
+        let support = product.join("Support");
+        let exe = support.join("uninstall.exe");
+        std::fs::create_dir_all(&support).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        let mut app = App {
+            name: "Example Product v2.4".into(),
+            version: "2.4".into(),
+            command: format!("\"{}\" /uninstall", exe.display()),
+            location: fixture
+                .join("missing registration")
+                .to_string_lossy()
+                .into_owned(),
+            declared_location: true,
+            ..App::default()
+        };
+        recover_executable_location(&mut app);
+        assert_eq!(Path::new(&app.location), product);
+        assert!(!app.declared_location);
+        app.name = "Example Browser Web App".into();
+        app.location.clear();
+        app.command = format!("\"{}\" --uninstall-app-id=test", exe.display());
+        recover_executable_location(&mut app);
+        assert!(app.location.is_empty());
+
+        std::fs::remove_file(exe).unwrap();
+        for dir in [support, product, fixture] {
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
 
     #[test]
     #[ignore = "requires a writable Windows user registry for a volatile MSI fixture"]

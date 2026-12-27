@@ -531,6 +531,7 @@ impl Ui {
                             && cached.key == displayed.key
                             && cached.user == displayed.user
                             && cached.wow == displayed.wow
+                            && cached.msi_sid == displayed.msi_sid
                             && cached.location == displayed.location
                         {
                             cached.size = size;

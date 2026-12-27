@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::{current_user_sid, packed_product_code, MSI_MACHINE_SID, MSI_USER_DATA};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
@@ -14,9 +15,7 @@ use winreg::{enums::*, RegKey, RegValue};
 mod store_cleanup;
 
 type KeySnapshot = Vec<(String, u64)>;
-const MSI_USER_DATA: &str = r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData";
 const MSI_USER_REGISTRATION: &str = r"Software\Microsoft\Installer";
-const MSI_MACHINE_SID: &str = "S-1-5-18";
 
 #[derive(Clone, Debug)]
 enum Trace {
@@ -201,6 +200,7 @@ fn same_desktop_entry(app: &App, other: &App) -> bool {
     other.package.is_empty()
         && app.user == other.user
         && app.wow == other.wow
+        && app.msi_sid == other.msi_sid
         && app.key.eq_ignore_ascii_case(&other.key)
 }
 
@@ -719,7 +719,17 @@ fn scan(
             traces.extend(links.into_iter().map(Trace::Shortcut));
         }
     }
-    if app.current() {
+    let registration = app.path();
+    let existing = traces.iter().position(|trace| {
+        matches!(trace, Trace::Key { user, view, path, .. }
+            if *user == app.user && *view == app.view() && path.eq_ignore_ascii_case(&registration))
+    });
+    if let Some(index) = existing {
+        // An MSI catalog entry can itself be the Installer UserData product key.
+        // Keep it available for the registration checks on earlier traces.
+        let trace = traces.remove(index);
+        traces.push(trace);
+    } else if app.current() {
         traces.push(Trace::Registration);
     }
     traces
@@ -808,64 +818,6 @@ fn add_installer_folders(traces: &mut Vec<Trace>, scope: &InstallScope) {
                 expected: Arc::new(value),
             });
         }
-    }
-}
-
-fn packed_product_code(product: &str) -> Option<String> {
-    let groups = catalog::msi_product_groups(product)?;
-    let mut packed = String::with_capacity(32);
-    for group in &groups[..3] {
-        packed.extend(group.chars().rev());
-    }
-    for group in &groups[3..] {
-        for pair in group.as_bytes().chunks_exact(2) {
-            packed.push(char::from(pair[1]));
-            packed.push(char::from(pair[0]));
-        }
-    }
-    packed.make_ascii_uppercase();
-    Some(packed)
-}
-
-fn current_user_sid() -> Option<String> {
-    use windows_sys::Win32::{
-        Security::{
-            Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY,
-            TOKEN_USER,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-    unsafe {
-        let mut token = null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return None;
-        }
-        let mut bytes = 0;
-        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut bytes);
-        let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
-        let valid = bytes >= size_of::<TOKEN_USER>() as u32
-            && GetTokenInformation(
-                token,
-                TokenUser,
-                buffer.as_mut_ptr().cast(),
-                bytes,
-                &mut bytes,
-            ) != 0;
-        CloseHandle(token);
-        if !valid {
-            return None;
-        }
-        let mut sid = null_mut();
-        if ConvertSidToStringSidW((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut sid) == 0 {
-            return None;
-        }
-        let mut len = 0;
-        while *sid.add(len) != 0 {
-            len += 1;
-        }
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, len));
-        LocalFree(sid.cast());
-        Some(text)
     }
 }
 
@@ -1912,6 +1864,7 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::{current_user_sid, packed_product_code, MSI_MACHINE_SID, MSI_USER_DATA};
 
     struct TestKey<'a>(&'a RegKey, String);
     impl Drop for TestKey<'_> {
