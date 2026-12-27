@@ -53,7 +53,12 @@ fn data_folder(identity: &Identity<'_>) -> Option<Trace> {
     if canonical.parent() != Some(base_canonical.as_path()) || !is_app_directory(&path) {
         return None;
     }
-    Some(Trace::Folder { path, canonical })
+    Some(Trace::Folder {
+        path,
+        canonical,
+        data_root: None,
+        default_checked: true,
+    })
 }
 
 fn open_key(root: &RegKey, path: &str) -> Option<RegKey> {

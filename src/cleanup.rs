@@ -22,6 +22,8 @@ enum Trace {
     Folder {
         path: PathBuf,
         canonical: PathBuf,
+        data_root: Option<PathBuf>,
+        default_checked: bool,
     },
     Shortcut(shortcuts::Shortcut),
     Key {
@@ -29,6 +31,7 @@ enum Trace {
         view: u32,
         path: String,
         snapshot: Arc<KeySnapshot>,
+        default_checked: bool,
     },
     Value {
         user: bool,
@@ -79,6 +82,7 @@ fn push_key_trace(traces: &mut Vec<Trace>, key: &RegKey, user: bool, view: u32, 
             view,
             path,
             snapshot: Arc::new(snapshot),
+            default_checked: true,
         });
     }
 }
@@ -111,24 +115,11 @@ fn documents_folder() -> Option<PathBuf> {
     actions::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Documents)
 }
 
-fn document_data_folder(documents: &Path, product: &str) -> Option<PathBuf> {
-    if !catalog::name_component(product) {
-        return None;
-    }
-    let path = documents.join(product);
-    let base = local_directory(documents)?;
-    let canonical = local_directory(&path)?;
-    (canonical.parent() == Some(base.as_path())).then_some(path)
-}
-
-fn is_app_directory(path: &Path) -> bool {
-    let Some(canonical) = local_directory(path) else {
-        return false;
-    };
+fn allowed_folder(path: &Path) -> bool {
     let Some(leaf) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if [
+    ![
         "windows",
         "microsoft",
         "common files",
@@ -148,7 +139,32 @@ fn is_app_directory(path: &Path) -> bool {
     ]
     .iter()
     .any(|name| leaf.eq_ignore_ascii_case(name))
+}
+
+fn data_folder_within(root: &Path, path: &Path, canonical: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let depth = relative.components().count();
+    if !(1..=2).contains(&depth)
+        || !allowed_folder(path)
+        || path.parent().and_then(local_directory).as_deref() != canonical.parent()
     {
+        return false;
+    }
+    let Some(root) = local_directory(root) else {
+        return false;
+    };
+    canonical
+        .strip_prefix(root)
+        .is_ok_and(|relative| relative.components().count() == depth)
+}
+
+fn is_app_directory(path: &Path) -> bool {
+    let Some(canonical) = local_directory(path) else {
+        return false;
+    };
+    if !allowed_folder(path) {
         return false;
     }
     [
@@ -187,6 +203,15 @@ fn same_desktop_entry(app: &App, other: &App) -> bool {
         && app.key.eq_ignore_ascii_case(&other.key)
 }
 
+fn shared_installation(app: &App, apps: &[App], canonical: &Path) -> bool {
+    apps.iter().any(|other| {
+        !same_desktop_entry(app, other)
+            && local_directory(Path::new(&other.location)).is_some_and(|other| {
+                contains_path(canonical, &other) || contains_path(&other, canonical)
+            })
+    })
+}
+
 fn verified_installation_identity(app: &App, path: &Path, canonical: &Path) -> bool {
     if !app.declared_location {
         let Some(leaf) = path.file_name().and_then(|name| name.to_str()) else {
@@ -219,13 +244,7 @@ fn owned_location(app: &App, apps: &[App]) -> Option<PathBuf> {
     if !is_app_directory(&path) || !verified_installation_identity(app, &path, &canonical) {
         return None;
     }
-    let shared = apps.iter().any(|other| {
-        !same_desktop_entry(app, other)
-            && local_directory(Path::new(&other.location)).is_some_and(|other| {
-                contains_path(&canonical, &other) || contains_path(&other, &canonical)
-            })
-    });
-    (!shared).then_some(path)
+    (!shared_installation(app, apps, &canonical)).then_some(path)
 }
 
 pub struct InstallScope {
@@ -481,10 +500,121 @@ impl SoftwareScan<'_> {
     }
 }
 
+fn partial_registry_name(product: &str, name: &str) -> bool {
+    allowed_component(name) && catalog::partial_data_name(product, &catalog::data_name(name))
+}
+
+fn partial_registry_path(
+    root: &RegKey,
+    product: &str,
+    view: u32,
+    stop: &AtomicBool,
+) -> Option<String> {
+    let normalized = catalog::data_name(product);
+    let mut matched = None;
+    for parent in root.enum_keys().flatten() {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        if skip_software_branch(&parent)
+            || !partial_registry_name(&normalized, &parent)
+            || (parent.eq_ignore_ascii_case("Origin") && product.contains("Origins"))
+        {
+            continue;
+        }
+        let Ok(branch) = checked_key(root, &parent, view) else {
+            continue;
+        };
+        let Ok(info) = branch.query_info() else {
+            continue;
+        };
+        if info.sub_keys == 0 && info.values != 0 {
+            if matched.replace(parent).is_some() {
+                return None;
+            }
+            continue;
+        }
+        for child in branch.enum_keys().flatten() {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if !partial_registry_name(&normalized, &child) {
+                continue;
+            }
+            let path = format!(r"{parent}\{child}");
+            if !skip_software_branch(&path)
+                && checked_key(&branch, &child, view).is_ok()
+                && matched.replace(path).is_some()
+            {
+                return None;
+            }
+        }
+    }
+    matched
+}
+
+fn add_registry_path_candidate(
+    traces: &mut Vec<Trace>,
+    root: &RegKey,
+    app: &App,
+    other_names: &[String],
+    (user, view): (bool, u32),
+    stop: &AtomicBool,
+) {
+    let Some(relative) = partial_registry_path(root, &app.name, view, stop) else {
+        return;
+    };
+    let leaf = relative.rsplit('\\').next().unwrap_or(&relative);
+    let path = format!(r"Software\{relative}");
+    if other_names
+        .iter()
+        .any(|name| partial_registry_name(name, leaf))
+        || traces.iter().any(|trace| {
+            matches!(trace,
+                Trace::Key { user: u, view: v, path: candidate, .. }
+                | Trace::Value { user: u, view: v, path: candidate, .. }
+                if *u == user && *v == view && (registry_path_contains(&path, candidate)
+                    || registry_path_contains(candidate, &path)))
+        })
+    {
+        return;
+    }
+    if let Ok(key) = checked_key(root, &relative, view) {
+        if let Ok(snapshot) = key_snapshot(&key, view) {
+            traces.push(Trace::Key {
+                user,
+                view,
+                path,
+                snapshot: Arc::new(snapshot),
+                default_checked: false,
+            });
+        }
+    }
+}
+
+fn competing_data_names(app: &App, apps: &[App]) -> Vec<String> {
+    apps.iter()
+        .filter(|other| !same_desktop_entry(app, other))
+        .flat_map(|other| [Some(other.name.as_str()), catalog::versionless_name(other)])
+        .flatten()
+        .map(catalog::data_name)
+        .collect()
+}
+
+fn registry_path_contains(parent: &str, path: &str) -> bool {
+    let parent = parent.to_lowercase();
+    let path = path.to_lowercase();
+    path == parent
+        || path
+            .strip_prefix(&parent)
+            .is_some_and(|tail| tail.starts_with('\\'))
+}
+
 fn scan(
     app: &App,
     apps: &[App],
     before_uninstall: Option<InstallScope>,
+    forced_msi_context: Option<&str>,
     stop: &AtomicBool,
 ) -> Vec<Trace> {
     if !app.package.is_empty() {
@@ -492,15 +622,18 @@ fn scan(
     }
     let location = InstallScope::from_inventory(app, apps);
     let products = registry_names(app, apps);
-    let mut folders = actions::candidates(app);
+    let unique_title = products.contains(&app.name.as_str());
+    let other_names = if unique_title {
+        competing_data_names(app, apps)
+    } else {
+        Vec::new()
+    };
+    let mut folders = if unique_title {
+        actions::candidates(app)
+    } else {
+        Vec::new()
+    };
     folders.extend(location.iter().map(|scope| scope.path.clone()));
-    if (location.is_some() || before_uninstall.is_some()) && products.contains(&app.name.as_str()) {
-        if let Some(path) =
-            documents_folder().and_then(|documents| document_data_folder(&documents, &app.name))
-        {
-            folders.push(path);
-        }
-    }
     folders.retain(|candidate| {
         if !is_app_directory(candidate) {
             return false;
@@ -508,12 +641,7 @@ fn scan(
         let Some(canonical) = local_directory(candidate) else {
             return false;
         };
-        !apps.iter().any(|other| {
-            !same_desktop_entry(app, other)
-                && local_directory(Path::new(&other.location)).is_some_and(|other| {
-                    contains_path(&canonical, &other) || contains_path(&other, &canonical)
-                })
-        })
+        !shared_installation(app, apps, &canonical)
     });
     folders.sort_by_key(|path| path.to_string_lossy().to_lowercase());
     folders.dedup_by(|a, b| {
@@ -524,9 +652,25 @@ fn scan(
         .into_iter()
         .filter_map(|path| {
             let canonical = local_directory(&path)?;
-            Some(Trace::Folder { path, canonical })
+            Some(Trace::Folder {
+                path,
+                canonical,
+                data_root: None,
+                default_checked: true,
+            })
         })
         .collect();
+    if unique_title {
+        add_data_folders(
+            &mut traces,
+            app,
+            apps,
+            &other_names,
+            catalog::desktop_data_roots(),
+            location.is_some() || before_uninstall.is_some(),
+            stop,
+        );
+    }
     let scope = before_uninstall.or(location);
     if !products.is_empty() || scope.is_some() {
         for (user, view) in REGISTRY_VIEWS {
@@ -543,6 +687,16 @@ fn scan(
                     stop,
                 }
                 .collect(&root, &mut traces);
+                if unique_title {
+                    add_registry_path_candidate(
+                        &mut traces,
+                        &root,
+                        app,
+                        &other_names,
+                        (user, view),
+                        stop,
+                    );
+                }
             }
         }
     }
@@ -551,7 +705,7 @@ fn scan(
         add_installer_folders(&mut traces, scope);
     }
     if !stop.load(Ordering::Relaxed) {
-        add_msi_traces(&mut traces, app, stop);
+        add_msi_traces(&mut traces, app, forced_msi_context, stop);
         let msi = app.windows_installer && packed_product_code(&app.key).is_some();
         if scope.is_some() || msi {
             let links = shortcuts::find(stop, |target| match target {
@@ -567,6 +721,50 @@ fn scan(
         traces.push(Trace::Registration);
     }
     traces
+}
+
+fn add_data_folders(
+    traces: &mut Vec<Trace>,
+    app: &App,
+    apps: &[App],
+    other_names: &[String],
+    roots: impl IntoIterator<Item = PathBuf>,
+    known_installation: bool,
+    stop: &AtomicBool,
+) {
+    if !catalog::name_component(&app.name) {
+        return;
+    }
+    for root in roots {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(path) = catalog::data_folder(&root, &[&app.name], &|leaf| {
+            !other_names
+                .iter()
+                .any(|name| catalog::partial_data_name(name, leaf))
+        }) else {
+            continue;
+        };
+        let Some(canonical) = local_directory(&path) else {
+            continue;
+        };
+        if !data_folder_within(&root, &path, &canonical)
+            || shared_installation(app, apps, &canonical)
+            || traces.iter().any(|trace| {
+                matches!(trace, Trace::Folder { canonical: existing, .. }
+                    if contains_path(existing, &canonical) || contains_path(&canonical, existing))
+            })
+        {
+            continue;
+        }
+        traces.push(Trace::Folder {
+            default_checked: known_installation && path == root.join(&app.name),
+            path,
+            canonical,
+            data_root: Some(root),
+        });
+    }
 }
 
 fn add_app_paths(traces: &mut Vec<Trace>, scope: &InstallScope) {
@@ -676,6 +874,28 @@ fn collect_msi_product(
     product: &str,
     stop: &AtomicBool,
 ) {
+    if let Ok(components) = checked_key(user_data, "Components", KEY_WOW64_64KEY) {
+        for component in components.enum_keys().flatten() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if component.len() != 32 || !component.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
+            let value = checked_key(&components, &component, KEY_WOW64_64KEY)
+                .and_then(|key| key.get_raw_value(product));
+            if let Ok(value) = value {
+                traces.push(Trace::Value {
+                    user: false,
+                    view: KEY_WOW64_64KEY,
+                    path: format!(r"{base}\Components\{component}"),
+                    name: product.to_owned(),
+                    expected: Arc::new(value),
+                });
+            }
+        }
+    }
+    // Keep the product registration available while its component values are reviewed.
     let product_path = format!(r"Products\{product}");
     if let Ok(key) = checked_key(user_data, &product_path, KEY_WOW64_64KEY) {
         push_key_trace(
@@ -686,31 +906,9 @@ fn collect_msi_product(
             format!(r"{base}\{product_path}"),
         );
     }
-    let Ok(components) = checked_key(user_data, "Components", KEY_WOW64_64KEY) else {
-        return;
-    };
-    for component in components.enum_keys().flatten() {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        if component.len() != 32 || !component.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            continue;
-        }
-        let value = checked_key(&components, &component, KEY_WOW64_64KEY)
-            .and_then(|key| key.get_raw_value(product));
-        if let Ok(value) = value {
-            traces.push(Trace::Value {
-                user: false,
-                view: KEY_WOW64_64KEY,
-                path: format!(r"{base}\Components\{component}"),
-                name: product.to_owned(),
-                expected: Arc::new(value),
-            });
-        }
-    }
 }
 
-fn msi_context_has_no_product(code: &str, sid: &str) -> bool {
+fn msi_context_registered(code: &str, sid: &str) -> io::Result<bool> {
     use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
         MsiEnumProductsExW, MSIINSTALLCONTEXT_MACHINE, MSIINSTALLCONTEXT_USERMANAGED,
         MSIINSTALLCONTEXT_USERUNMANAGED,
@@ -737,7 +935,11 @@ fn msi_context_has_no_product(code: &str, sid: &str) -> bool {
             null_mut(),
         )
     };
-    result == ERROR_NO_MORE_ITEMS
+    match result {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_NO_MORE_ITEMS => Ok(false),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
 }
 
 fn registration_paths_absent(root: &RegKey, paths: &[&str]) -> bool {
@@ -749,8 +951,8 @@ fn registration_paths_absent(root: &RegKey, paths: &[&str]) -> bool {
     })
 }
 
-fn secondary_msi_context_clear(code: &str, product: &str, sid: &str) -> bool {
-    if !msi_context_has_no_product(code, sid) {
+fn stale_msi_context(code: &str, product: &str, sid: &str) -> bool {
+    if !matches!(msi_context_registered(code, sid), Ok(false)) {
         return false;
     }
     let uninstall = format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{code}");
@@ -767,11 +969,18 @@ fn secondary_msi_context_clear(code: &str, product: &str, sid: &str) -> bool {
     registration_paths_absent(&profile, &[&uninstall, &classes, &advertised])
 }
 
-fn selected_msi_context<'a>(app: &App, current_user: Option<&'a str>) -> Option<&'a str> {
-    if app.user {
-        current_user
-    } else {
-        Some(MSI_MACHINE_SID)
+fn selected_msi_context(app: &App) -> Option<String> {
+    if !app.windows_installer || catalog::msi_product_groups(&app.key).is_none() {
+        return None;
+    }
+    let user = current_user_sid()?;
+    // An Apps & Features key in HKLM can represent a per-user MSI.
+    let machine = msi_context_registered(&app.key, MSI_MACHINE_SID).ok()?;
+    let per_user = msi_context_registered(&app.key, &user).ok()?;
+    match (machine, per_user) {
+        (true, false) => Some(MSI_MACHINE_SID.to_owned()),
+        (false, true) => Some(user),
+        _ => None,
     }
 }
 
@@ -799,25 +1008,26 @@ fn collect_msi_contexts(
     }
 }
 
-fn add_msi_traces(traces: &mut Vec<Trace>, app: &App, stop: &AtomicBool) {
+fn add_msi_traces(
+    traces: &mut Vec<Trace>,
+    app: &App,
+    forced_context: Option<&str>,
+    stop: &AtomicBool,
+) {
     if !app.windows_installer {
         return;
     }
     let Some(product) = packed_product_code(&app.key) else {
         return;
     };
-    let user = current_user_sid();
-    let Some(selected) = selected_msi_context(app, user.as_deref()) else {
-        return;
-    };
     if let Ok(root) = checked_key(&hive(false), MSI_USER_DATA, KEY_WOW64_64KEY) {
         collect_msi_contexts(traces, &root, &product, stop, |sid| {
-            sid == selected || secondary_msi_context_clear(&app.key, &product, sid)
+            forced_context == Some(sid) || stale_msi_context(&app.key, &product, sid)
         });
     }
 }
 
-fn recheck_msi_context(app: &App, path: &str) -> Result<(), String> {
+fn recheck_msi_context(app: &App, path: &str, forced_context: Option<&str>) -> Result<(), String> {
     let Some((sid, _)) = path
         .strip_prefix(MSI_USER_DATA)
         .and_then(|path| path.strip_prefix('\\'))
@@ -828,9 +1038,10 @@ fn recheck_msi_context(app: &App, path: &str) -> Result<(), String> {
     let Some(product) = packed_product_code(&app.key) else {
         return Err("The Windows Installer product code is invalid.".into());
     };
-    let user = current_user_sid();
-    if selected_msi_context(app, user.as_deref()) == Some(sid)
-        || secondary_msi_context_clear(&app.key, &product, sid)
+    if (forced_context == Some(sid)
+        && app.current()
+        && selected_msi_context(app).as_deref() == Some(sid))
+        || stale_msi_context(&app.key, &product, sid)
     {
         Ok(())
     } else {
@@ -868,6 +1079,18 @@ impl Trace {
         matches!(self, Self::Folder { .. } | Self::Shortcut(_))
     }
 
+    fn checked_by_default(&self) -> bool {
+        match self {
+            Self::Folder {
+                default_checked, ..
+            }
+            | Self::Key {
+                default_checked, ..
+            } => *default_checked,
+            _ => true,
+        }
+    }
+
     fn label(&self, app: &App) -> String {
         match self {
             Self::Folder { path, .. } => path.display().to_string(),
@@ -886,9 +1109,23 @@ impl Trace {
         }
     }
 
-    fn remove(&self, app: &App, stop: &AtomicBool) -> Removal {
-        if let Self::Folder { path, canonical } = self {
-            if !is_app_directory(path) || local_directory(path).as_deref() != Some(canonical) {
+    fn remove(&self, app: &App, forced_msi_context: Option<&str>, stop: &AtomicBool) -> Removal {
+        if let Self::Folder {
+            path,
+            canonical,
+            data_root,
+            ..
+        } = self
+        {
+            let inside = match data_root {
+                Some(root) => {
+                    data_folder_within(root, path, canonical)
+                        && catalog::data_folder(root, &[&app.name], &|_| true).as_ref()
+                            == Some(path)
+                }
+                None => is_app_directory(path),
+            };
+            if !inside || local_directory(path).as_deref() != Some(canonical) {
                 return Removal::failed("The directory changed during review.");
             }
             return remove_files(path, stop, |entry| {
@@ -901,7 +1138,7 @@ impl Trace {
         }
         let result = match self {
             Self::Shortcut(link) => link.remove().map_err(|error| error.to_string()),
-            _ => self.remove_registry(app),
+            _ => self.remove_registry(app, forced_msi_context),
         };
         match result {
             Ok(()) => Removal::default(),
@@ -909,7 +1146,7 @@ impl Trace {
         }
     }
 
-    fn remove_registry(&self, app: &App) -> Result<(), String> {
+    fn remove_registry(&self, app: &App, forced_msi_context: Option<&str>) -> Result<(), String> {
         match self {
             Self::Folder { .. } | Self::Shortcut(_) => {
                 unreachable!("File system handled before registry removal")
@@ -922,7 +1159,7 @@ impl Trace {
                 name,
                 expected,
             } => {
-                recheck_msi_context(app, path)?;
+                recheck_msi_context(app, path, forced_msi_context)?;
                 let key = hive(*user)
                     .open_subkey_with_flags(path, KEY_QUERY_VALUE | KEY_SET_VALUE | view)
                     .map_err(|error| error.to_string())?;
@@ -933,9 +1170,24 @@ impl Trace {
                 view,
                 path,
                 snapshot: expected,
+                default_checked,
             } => {
-                recheck_msi_context(app, path)?;
+                recheck_msi_context(app, path, forced_msi_context)?;
                 let root = hive(*user);
+                if !default_checked {
+                    let software =
+                        checked_key(&root, "Software", *view).map_err(|error| error.to_string())?;
+                    let relative =
+                        partial_registry_path(&software, &app.name, *view, &AtomicBool::new(false));
+                    if relative
+                        .as_ref()
+                        .map(|name| format!(r"Software\{name}"))
+                        .as_ref()
+                        != Some(path)
+                    {
+                        return Err("The registry match changed during review.".into());
+                    }
+                }
                 let key = checked_key(&root, path, *view).map_err(|e| e.to_string())?;
                 let current = key_snapshot(&key, *view).map_err(|e| e.to_string())?;
                 if current != **expected {
@@ -1149,6 +1401,7 @@ enum Update {
 
 struct Review {
     app: App,
+    forced_msi_context: Option<String>,
     traces: Vec<Trace>,
     entries: Vec<(HTREEITEM, HTREEITEM)>,
     scan_result: Option<Receiver<Vec<Trace>>>,
@@ -1242,7 +1495,12 @@ unsafe fn populate_tree(tree: HWND, review: &mut Review) {
         };
         entries.push((
             parent,
-            insert(tree, parent, &trace.label(&review.app), true),
+            insert(
+                tree,
+                parent,
+                &trace.label(&review.app),
+                trace.checked_by_default(),
+            ),
         ));
     }
     review.entries = entries;
@@ -1365,6 +1623,7 @@ unsafe extern "system" fn review_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 return 1;
             }
             let app = review.app.clone();
+            let forced_msi_context = review.forced_msi_context.clone();
             let stop = Arc::clone(&review.stop);
             let (send, recv) = channel();
             review.requested = selected.len();
@@ -1392,7 +1651,7 @@ unsafe extern "system" fn review_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let result = trace.remove(&app, &stop);
+                    let result = trace.remove(&app, forced_msi_context.as_deref(), &stop);
                     if send
                         .send(Update::Processed {
                             label: trace.label(&app),
@@ -1547,14 +1806,27 @@ pub fn show(
     apps: &[App],
     dark: bool,
     before_uninstall: Option<InstallScope>,
+    force_removal: bool,
 ) {
     let (send, scan_result) = channel();
     let entry = app.clone();
     let inventory = apps.to_vec();
     let stop = Arc::new(AtomicBool::new(false));
     let scanner_stop = Arc::clone(&stop);
+    let forced_msi_context = if force_removal && app.current() {
+        selected_msi_context(app)
+    } else {
+        None
+    };
+    let scan_context = forced_msi_context.clone();
     std::thread::spawn(move || {
-        let _ = send.send(scan(&entry, &inventory, before_uninstall, &scanner_stop));
+        let _ = send.send(scan(
+            &entry,
+            &inventory,
+            before_uninstall,
+            scan_context.as_deref(),
+            &scanner_stop,
+        ));
     });
     unsafe {
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
@@ -1564,6 +1836,7 @@ pub fn show(
         let template = dialog_template();
         let review = RefCell::new(Review {
             app: app.clone(),
+            forced_msi_context,
             traces: Vec::new(),
             entries: Vec::new(),
             scan_result: Some(scan_result),
@@ -1663,7 +1936,7 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(traces.len(), 2, "{traces:?}");
-        let Trace::Value { name, expected, .. } = &traces[1] else {
+        let Trace::Value { name, expected, .. } = &traces[0] else {
             panic!("Missing product specific value");
         };
         assert_eq!(name, product);
@@ -1718,14 +1991,61 @@ mod tests {
 
     #[test]
     fn native_msi_check_distinguishes_a_missing_product_from_an_invalid_request() {
-        assert!(msi_context_has_no_product(
-            "{3C0F5A18-BE76-4A3F-BD11-5E0373D093A3}",
-            MSI_MACHINE_SID
-        ));
-        assert!(!msi_context_has_no_product(
-            "missing-product",
-            MSI_MACHINE_SID
-        ));
+        assert_eq!(
+            msi_context_registered("{3C0F5A18-BE76-4A3F-BD11-5E0373D093A3}", MSI_MACHINE_SID)
+                .unwrap(),
+            false
+        );
+        assert!(msi_context_registered("missing-product", MSI_MACHINE_SID).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a writable Windows user registry for a volatile fixture"]
+    fn registry_path_candidate_preserves_sibling_products() {
+        let view = KEY_WOW64_64KEY;
+        let software = hive(true)
+            .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE | view)
+            .unwrap();
+        let fixture = format!("CanaryRegistryPathProbe{}", std::process::id());
+        let (vendor, disposition) = software
+            .create_subkey_with_options_flags(&fixture, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        assert!(matches!(disposition, REG_CREATED_NEW_KEY));
+        let _owned = TestKey(&software, fixture.clone());
+        for child in ["Suite Words", "Other Application"] {
+            vendor
+                .create_subkey_with_options_flags(child, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+                .unwrap()
+                .0
+                .set_value("Fixture", &"local test data")
+                .unwrap();
+        }
+        let app = App {
+            name: format!("{fixture} Suite Words 2"),
+            ..App::default()
+        };
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            partial_registry_path(&software, &app.name, view, &stop),
+            Some(format!(r"{fixture}\Suite Words"))
+        );
+        let mut traces = Vec::new();
+        add_registry_path_candidate(&mut traces, &software, &app, &[], (true, view), &stop);
+        assert_eq!(traces.len(), 1);
+        let trace = &traces[0];
+        assert!(!trace.checked_by_default());
+        assert!(trace
+            .label(&app)
+            .ends_with(&format!(r"\{fixture}\Suite Words")));
+        vendor
+            .create_subkey_with_options_flags("Suite Words 2", REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        assert!(!trace.remove(&app, None, &stop).errors.is_empty());
+        assert!(vendor.open_subkey("Suite Words").is_ok());
+        vendor.delete_subkey("Suite Words 2").unwrap();
+        assert!(trace.remove(&app, None, &stop).errors.is_empty());
+        assert!(vendor.open_subkey("Suite Words").is_err());
+        assert!(vendor.open_subkey("Other Application").is_ok());
     }
 
     #[test]
@@ -1885,20 +2205,49 @@ mod tests {
     }
 
     #[test]
-    fn document_data_matches_the_exact_product_folder() {
+    fn document_data_reviews_a_nested_product_without_deleting_its_siblings() {
         let documents =
             std::env::temp_dir().join(format!("SlopCleaner-documents-{}", std::process::id()));
         fs::create_dir(&documents).unwrap();
-        let target = documents.join("Example Product");
-        fs::create_dir(&target).unwrap();
-        let matched = document_data_folder(&documents, "Example Product");
-        let similar = document_data_folder(&documents, "Example Product Suite");
-        let outside = document_data_folder(&documents, r"..\Example Product");
-        fs::remove_dir(&target).unwrap();
+        let parent = documents.join("Example");
+        let target = parent.join("Product Suite");
+        let sibling = parent.join("Other App");
+        let duplicate = documents.join("Example Product Suite Backup");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let app = App {
+            name: "Example Product Suite".into(),
+            ..App::default()
+        };
+        let stop = AtomicBool::new(false);
+        let mut traces = Vec::new();
+        add_data_folders(
+            &mut traces,
+            &app,
+            &[],
+            &[],
+            [documents.clone()],
+            true,
+            &stop,
+        );
+        assert_eq!(traces.len(), 1);
+        let trace = &traces[0];
+        assert_eq!(trace.label(&app), target.to_string_lossy());
+        assert!(!trace.checked_by_default());
+
+        fs::create_dir(&duplicate).unwrap();
+        assert!(!trace.remove(&app, None, &stop).errors.is_empty());
+        assert!(target.is_dir());
+        fs::remove_dir(&duplicate).unwrap();
+
+        let removed = trace.remove(&app, None, &stop);
+        assert!(removed.errors.is_empty(), "{:?}", removed.errors);
+        assert_eq!(removed.scheduled, 0);
+        assert!(!target.exists());
+        assert!(sibling.is_dir());
+        fs::remove_dir(sibling).unwrap();
+        fs::remove_dir(parent).unwrap();
         fs::remove_dir(&documents).unwrap();
-        assert_eq!(matched, Some(target));
-        assert!(similar.is_none());
-        assert!(outside.is_none());
     }
 
     #[test]
@@ -1934,13 +2283,23 @@ mod tests {
                 dwICC: ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS,
             });
             let (send, recv) = channel();
-            send.send(vec![Trace::Registration]).unwrap();
+            send.send(vec![
+                Trace::Registration,
+                Trace::Folder {
+                    path: PathBuf::from(r"C:\Fixture\Vendor\Data"),
+                    canonical: PathBuf::from(r"C:\Fixture\Vendor\Data"),
+                    data_root: Some(PathBuf::from(r"C:\Fixture")),
+                    default_checked: false,
+                },
+            ])
+            .unwrap();
             let review = RefCell::new(Review {
                 app: App {
                     name: "SlopCleaner Test Fixture".into(),
                     key: "TestFixture".into(),
                     ..App::default()
                 },
+                forced_msi_context: None,
                 traces: Vec::new(),
                 entries: Vec::new(),
                 scan_result: Some(recv),
@@ -1974,9 +2333,11 @@ mod tests {
             let _dialog = TestDialog(h);
             SendMessageW(h, WM_TIMER, TIMER, 0);
             let tree = GetDlgItem(h, TREE);
-            assert_eq!(review.borrow().entries.len(), 1);
+            assert_eq!(review.borrow().entries.len(), 2);
             let (group, entry) = review.borrow().entries[0];
             assert!(checked(tree, group) && checked(tree, entry));
+            let (group, entry) = review.borrow().entries[1];
+            assert!(checked(tree, group) && !checked(tree, entry));
             let (send, recv) = channel();
             send.send(Update::Processed {
                 label: "FakeTrace".into(),
@@ -2057,13 +2418,13 @@ mod tests {
         branch
             .create_subkey_with_options_flags("NewData", REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
             .unwrap();
-        assert!(reviewed.remove_registry(&App::default()).is_err());
+        assert!(reviewed.remove_registry(&App::default(), None).is_err());
         assert!(branch.open_subkey("NewData").is_ok());
         drop(branch);
         drop(key);
         traces.clear();
         add_key(&mut traces, true, KEY_WOW64_64KEY, path);
-        traces[0].remove_registry(&App::default()).unwrap();
+        traces[0].remove_registry(&App::default(), None).unwrap();
         assert!(root.open_subkey(&name).is_err());
     }
 

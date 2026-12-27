@@ -576,7 +576,7 @@ impl Ui {
                             locale::description(locale::Text::UninstallFailed)
                         );
                         if confirm(self.h, &prompt) {
-                            self.cleanup(&app, result.scope);
+                            self.cleanup(&app, result.scope, true);
                         }
                     }
                     Err(error) => {
@@ -585,11 +585,11 @@ impl Ui {
                     Ok(Completed)
                         if !modify && app.package.is_empty() && app.registration_absent() =>
                     {
-                        self.cleanup(&app, result.scope)
+                        self.cleanup(&app, result.scope, false)
                     }
                     Ok(StoreRemoved {
                         family_absent: Ok(true),
-                    }) => self.cleanup(&app, None),
+                    }) => self.cleanup(&app, None, false),
                     Ok(StoreRemoved {
                         family_absent: Err(error),
                     }) => {
@@ -619,8 +619,8 @@ impl Ui {
             self.refresh()
         }
     }
-    fn cleanup(&self, app: &App, scope: Option<cleanup::InstallScope>) {
-        cleanup::show(self.h, app, &self.apps, self.dark, scope);
+    fn cleanup(&self, app: &App, scope: Option<cleanup::InstallScope>, force: bool) {
+        cleanup::show(self.h, app, &self.apps, self.dark, scope, force);
     }
     fn remove(&self, app: &App) {
         if confirm(
@@ -915,7 +915,7 @@ impl Ui {
                                     locale::text(locale::Text::ForceRemoval)
                                 ),
                             ) {
-                                self.cleanup(a, None);
+                                self.cleanup(a, None, true);
                             }
                         }
                         self.refresh()

@@ -505,7 +505,14 @@ pub(crate) fn name_component(name: &str) -> bool {
         .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
-fn data_folder(parent: &Path, product_names: &[&str]) -> Option<PathBuf> {
+pub(crate) fn data_folder(
+    parent: &Path,
+    product_names: &[&str],
+    unique_partial: &impl Fn(&str) -> bool,
+) -> Option<PathBuf> {
+    if !local_real_directory(parent) {
+        return None;
+    }
     for &name in product_names {
         let direct = parent.join(name);
         if local_real_directory(&direct) {
@@ -528,7 +535,80 @@ fn data_folder(parent: &Path, product_names: &[&str]) -> Option<PathBuf> {
             return matches.next().is_none().then_some(first);
         }
     }
-    None
+    let names = product_names
+        .iter()
+        .map(|name| data_name(name))
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return None;
+    }
+    let mut candidates = parent.read_dir().ok()?.flatten().filter_map(|entry| {
+        let leaf = entry.file_name();
+        let leaf = leaf.to_str()?;
+        let path = entry.path();
+        let key = data_name(leaf);
+        if !names.iter().any(|name| partial_data_name(name, &key)) || !local_real_directory(&path) {
+            return None;
+        }
+        if leaf.eq_ignore_ascii_case("Origin")
+            && product_names.iter().any(|name| name.contains("Origins"))
+        {
+            return None;
+        }
+        let candidate = partial_data_folder(path, leaf, &names)?;
+        let candidate_name = candidate.file_name()?.to_str()?;
+        unique_partial(&data_name(candidate_name)).then_some(candidate)
+    });
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate)
+}
+
+pub(crate) fn data_name(name: &str) -> String {
+    name.replace(' ', "").to_lowercase()
+}
+
+pub(crate) fn partial_data_name(product: &str, folder: &str) -> bool {
+    (folder.encode_utf16().count() >= 5 && product.contains(folder))
+        || (product.encode_utf16().count() >= 5 && folder.contains(product))
+}
+
+fn partial_data_folder(path: PathBuf, leaf: &str, names: &[String]) -> Option<PathBuf> {
+    let microsoft = leaf.eq_ignore_ascii_case("Microsoft");
+    let mut matching = None;
+    let mut directories = 0;
+    let mut files = false;
+    for child in path.read_dir().ok()? {
+        let child = child.ok()?;
+        let kind = child.file_type().ok()?;
+        if !kind.is_dir() {
+            files |= kind.is_file();
+            continue;
+        }
+        directories += 1;
+        let child_name = child.file_name();
+        let Some(child_name) = child_name.to_str() else {
+            continue;
+        };
+        let key = data_name(child_name);
+        if names.iter().any(|name| partial_data_name(name, &key)) {
+            if microsoft
+                && ["Windows", "Office", "VisualStudio"]
+                    .iter()
+                    .any(|excluded| child_name.eq_ignore_ascii_case(excluded))
+            {
+                return None;
+            }
+            let child_path = child.path();
+            if matching.is_some() || !local_real_directory(&child_path) {
+                return None;
+            }
+            matching = Some(child_path);
+        }
+    }
+    if matching.is_none() && !microsoft && name_component(leaf) && (directories <= 1 || files) {
+        return Some(path);
+    }
+    matching
 }
 
 fn sizing_roots(
@@ -536,6 +616,7 @@ fn sizing_roots(
     owned: bool,
     data_dirs: &[PathBuf],
     unique_name: impl Fn(&str) -> bool,
+    unique_partial: impl Fn(&str) -> bool,
 ) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if owned && !app.location.is_empty() {
@@ -548,10 +629,10 @@ fn sizing_roots(
         .collect::<Vec<_>>();
     if !names.is_empty() {
         for dir in data_dirs {
-            roots.extend(data_folder(dir, &names));
+            roots.extend(data_folder(dir, &names, &unique_partial));
             if name_component(&app.publisher) && !app.publisher.eq_ignore_ascii_case(&app.name) {
                 let publisher = dir.join(&app.publisher);
-                roots.extend(data_folder(&publisher, &names));
+                roots.extend(data_folder(&publisher, &names, &unique_partial));
             }
         }
     }
@@ -578,11 +659,11 @@ fn sizing_roots(
     seen.into_iter().map(|(_, root)| root).collect()
 }
 
-pub fn desktop_size_jobs(apps: &[App]) -> Vec<DesktopSizeJob> {
+pub(crate) fn desktop_data_roots() -> Vec<PathBuf> {
     use windows_sys::Win32::UI::Shell::{
         FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_RoamingAppData,
     };
-    let data_dirs: Vec<_> = [
+    [
         &FOLDERID_Documents,
         &FOLDERID_RoamingAppData,
         &FOLDERID_LocalAppData,
@@ -590,7 +671,11 @@ pub fn desktop_size_jobs(apps: &[App]) -> Vec<DesktopSizeJob> {
     ]
     .into_iter()
     .filter_map(crate::actions::known_folder)
-    .collect();
+    .collect()
+}
+
+pub fn desktop_size_jobs(apps: &[App]) -> Vec<DesktopSizeJob> {
+    let data_dirs = desktop_data_roots();
     let standard_roots = [
         "ProgramFiles",
         "ProgramFiles(x86)",
@@ -616,15 +701,32 @@ pub fn desktop_size_jobs(apps: &[App]) -> Vec<DesktopSizeJob> {
         }
         *names.entry(key).or_insert(0usize) += 1;
     }
+    let partial_names = apps
+        .iter()
+        .map(|app| {
+            std::iter::once(app.name.as_str())
+                .chain(versionless_name(app))
+                .map(data_name)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     apps.iter()
         .enumerate()
         .filter(|(_, app)| app.size == 0)
         .filter_map(|(index, app)| {
             let unique = locations.get(&path_key(Path::new(&app.location))) == Some(&1)
                 && is_installation_subfolder(app, &standard_roots);
-            let roots = sizing_roots(app, unique, &data_dirs, |name| {
-                names.get(&name_key(name)) == Some(&1)
-            });
+            let roots = sizing_roots(
+                app,
+                unique,
+                &data_dirs,
+                |name| names.get(&name_key(name)) == Some(&1),
+                |folder| {
+                    !partial_names.iter().enumerate().any(|(other, names)| {
+                        index != other && names.iter().any(|name| partial_data_name(name, folder))
+                    })
+                },
+            );
             (!roots.is_empty()).then_some(DesktopSizeJob { index, roots })
         })
         .collect()
@@ -721,7 +823,13 @@ mod tests {
             location: install.to_string_lossy().into_owned(),
             ..App::default()
         };
-        let roots = sizing_roots(&app, true, std::slice::from_ref(&fixture), |_| true);
+        let roots = sizing_roots(
+            &app,
+            true,
+            std::slice::from_ref(&fixture),
+            |_| true,
+            |_| true,
+        );
         let stop = AtomicBool::new(false);
         let bytes: u64 = roots
             .iter()
@@ -762,7 +870,13 @@ mod tests {
             ..App::default()
         };
         assert!(is_installation_subfolder(&app, &[]));
-        let candidates = sizing_roots(&app, true, std::slice::from_ref(&fixture), |_| true);
+        let candidates = sizing_roots(
+            &app,
+            true,
+            std::slice::from_ref(&fixture),
+            |_| true,
+            |_| true,
+        );
         assert!(candidates.contains(&install) && candidates.contains(&alias));
         let job = DesktopSizeJob {
             index: 0,
@@ -770,13 +884,24 @@ mod tests {
         };
         assert_eq!(job.measure(&AtomicBool::new(false)), Some(2048));
         assert_eq!(
-            sizing_roots(&app, true, std::slice::from_ref(&fixture), |name| name
-                == app.name),
+            sizing_roots(
+                &app,
+                true,
+                std::slice::from_ref(&fixture),
+                |name| name == app.name,
+                |name| name != "exampleproduct",
+            ),
             [install.clone()]
         );
         std::fs::create_dir(&duplicate).unwrap();
         assert_eq!(
-            sizing_roots(&app, true, std::slice::from_ref(&fixture), |_| true),
+            sizing_roots(
+                &app,
+                true,
+                std::slice::from_ref(&fixture),
+                |_| true,
+                |_| true
+            ),
             [install.clone()]
         );
         app.command.clear();
@@ -784,6 +909,30 @@ mod tests {
         std::fs::remove_file(uninstall).unwrap();
         std::fs::remove_file(data).unwrap();
         for dir in [duplicate, alias, install, fixture] {
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn desktop_size_finds_the_matching_child_of_a_product_folder() {
+        let fixture =
+            std::env::temp_dir().join(format!("SlopCleaner-size-child-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let group = fixture.join("Example");
+        let child = group.join("Product Suite");
+        let unrelated = group.join("Other App");
+        let duplicate = fixture.join("Example Product Suite Backup");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&unrelated).unwrap();
+        let product = ["Example Product Suite"];
+        assert_eq!(
+            data_folder(&fixture, &product, &|_| true),
+            Some(child.clone())
+        );
+        assert!(data_folder(&fixture, &product, &|_| false).is_none());
+        std::fs::create_dir(&duplicate).unwrap();
+        assert!(data_folder(&fixture, &product, &|_| true).is_none());
+        for dir in [duplicate, unrelated, child, group, fixture] {
             std::fs::remove_dir(dir).unwrap();
         }
     }
