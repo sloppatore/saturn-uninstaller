@@ -1407,7 +1407,10 @@ fn dialog_template() -> Template {
         word(&mut words, 0);
     };
     item(
-        0x58818007,
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | (TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS) as u32,
         [8, 27, 344, 147],
         TREE as u32,
         "SysTreeView32",
@@ -1603,6 +1606,14 @@ unsafe fn populate_tree(tree: HWND, review: &mut Review) {
             SendMessageW(tree, TVM_EXPAND, TVE_EXPAND as _, group as _);
         }
     }
+    let first = if file_group != 0 as HTREEITEM {
+        file_group
+    } else {
+        registry_group
+    };
+    if first != 0 as HTREEITEM {
+        SendMessageW(tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as _, first as _);
+    }
     SendMessageW(tree, WM_SETREDRAW, 1, 0);
     InvalidateRect(tree, null(), 1);
 }
@@ -1696,9 +1707,9 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
             if dialog.dark {
                 let dark = 1u32;
                 DwmSetWindowAttribute(h, 20, &dark as *const _ as _, 4);
-                // Native theme rendering can paint light label rectangles even
-                // when the tree background is dark. Use explicit item colors.
-                SetWindowTheme(tree, wide("").as_ptr(), wide("").as_ptr());
+                // Keep native dark scrollbars, with explicit custom-draw colors
+                // for labels so the theme cannot introduce light rectangles.
+                SetWindowTheme(tree, wide("DarkMode_Explorer").as_ptr(), null());
                 SetWindowLongW(
                     tree,
                     GWL_EXSTYLE,
@@ -1723,6 +1734,7 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                 SendMessageW(tree, TVM_SETLINECOLOR, 0, rgb(65) as _);
             }
             set_text(h, &review.app.name);
+            EnableWindow(tree, 0);
             set_text(GetDlgItem(h, STATUS), locale::text(locale::Text::Scanning));
             EnableWindow(GetDlgItem(h, FINISH), 0);
             SetTimer(h, TIMER, 80, None);
@@ -1863,6 +1875,8 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                         } else {
                             set_text(status, locale::text(locale::Text::TracesFound));
                             populate_tree(GetDlgItem(h, TREE), &mut review);
+                            EnableWindow(GetDlgItem(h, TREE), 1);
+                            SetFocus(GetDlgItem(h, TREE));
                             EnableWindow(GetDlgItem(h, FINISH), 1);
                         }
                     }
@@ -2183,6 +2197,43 @@ mod tests {
             SendMessageW(window, WM_TIMER, TIMER, 0);
             assert_eq!(dialog.state.borrow().entries.len(), 17);
             assert_ne!(IsWindowEnabled(GetDlgItem(window, FINISH)), 0);
+            let tree = GetDlgItem(window, TREE);
+            assert_ne!(
+                IsWindowEnabled(tree),
+                0,
+                "Ready traces must accept user input"
+            );
+            let first = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as _, 0);
+            assert_eq!(
+                first,
+                SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as _, 0)
+            );
+            SendMessageW(tree, WM_VSCROLL, SB_BOTTOM as _, 0);
+            assert_ne!(
+                first,
+                SendMessageW(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as _, 0),
+                "The scrollbar must reach the bottom"
+            );
+            SendMessageW(tree, WM_VSCROLL, SB_TOP as _, 0);
+            SendMessageW(
+                tree,
+                WM_MOUSEWHEEL,
+                ((-120i16 as u16 as usize) << 16) as _,
+                0,
+            );
+            assert_ne!(
+                first,
+                SendMessageW(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as _, 0),
+                "Mouse wheel must scroll the trace list"
+            );
+            SendMessageW(tree, WM_VSCROLL, SB_TOP as _, 0);
+            SendMessageW(tree, WM_KEYDOWN, VK_END as _, 0);
+            assert_ne!(
+                first,
+                SendMessageW(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as _, 0),
+                "Keyboard must reach the last trace"
+            );
+            SendMessageW(tree, WM_VSCROLL, SB_TOP as _, 0);
             let status = GetDlgItem(window, STATUS);
             let dc = GetDC(status);
             {
