@@ -540,15 +540,7 @@ fn add_installer_folders(traces: &mut Vec<Trace>, scope: &InstallScope) {
 }
 
 fn packed_product_code(product: &str) -> Option<String> {
-    let guid = product.strip_prefix('{')?.strip_suffix('}')?;
-    let groups: Vec<_> = guid.split('-').collect();
-    if groups.iter().map(|group| group.len()).collect::<Vec<_>>() != [8, 4, 4, 4, 12]
-        || !groups
-            .iter()
-            .all(|group| group.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return None;
-    }
+    let groups = catalog::msi_product_groups(product)?;
     let mut packed = String::with_capacity(32);
     for group in &groups[..3] {
         packed.extend(group.chars().rev());

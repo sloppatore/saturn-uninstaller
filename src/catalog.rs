@@ -79,18 +79,29 @@ impl App {
     pub fn current(&self) -> bool {
         self.registration_matches(false)
     }
+    fn registration(&self) -> io::Result<RegKey> {
+        if self.key.is_empty() || self.key.contains(['\\', '/', '\0']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid registry key.",
+            ));
+        }
+        self.hive()
+            .open_subkey_with_flags(self.path(), KEY_READ | self.view())
+    }
+    pub fn registration_absent(&self) -> bool {
+        self.registration()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    }
     pub fn registration_matches(&self, modify: bool) -> bool {
-        !self.key.is_empty()
-            && !self.key.contains(['\\', '/', '\0'])
-            && self
-                .hive()
-                .open_subkey_with_flags(self.path(), KEY_READ | self.view())
-                .is_ok_and(|k| {
-                    value(&k, "DisplayName") == self.name
-                        && value(&k, "UninstallString") == self.command
-                        && (!modify
-                            || (!flag(&k, "NoModify") && value(&k, "ModifyPath") == self.modify))
-                })
+        self.registration().is_ok_and(|key| {
+            let windows_installer = flag(&key, "WindowsInstaller");
+            let (command, modify_path) = installer_commands(&key, &self.key, windows_installer);
+            value(&key, "DisplayName") == self.name
+                && command == self.command
+                && windows_installer == self.windows_installer
+                && (!modify || (!modify_path.is_empty() && modify_path == self.modify))
+        })
     }
     pub fn remove_entry(&self) -> io::Result<()> {
         if !self.current() {
@@ -102,6 +113,36 @@ impl App {
         root.delete_subkey_all(&self.key)
     }
 }
+pub(crate) fn msi_product_groups(product: &str) -> Option<[&str; 5]> {
+    let guid = product.strip_prefix('{')?.strip_suffix('}')?;
+    let mut parts = guid.split('-');
+    let mut groups = [""; 5];
+    for (group, length) in groups.iter_mut().zip([8, 4, 4, 4, 12]) {
+        *group = parts.next()?;
+        if group.len() != length || !group.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(groups)
+}
+
+fn installer_commands(key: &RegKey, product: &str, windows_installer: bool) -> (String, String) {
+    let mut uninstall = value(key, "UninstallString");
+    let no_modify = flag(key, "NoModify");
+    let mut modify = if no_modify {
+        String::new()
+    } else {
+        value(key, "ModifyPath")
+    };
+    if uninstall.is_empty() && windows_installer && msi_product_groups(product).is_some() {
+        uninstall = format!("msiexec /X{product}");
+        if !no_modify && modify.is_empty() {
+            modify = format!("msiexec /I{product}");
+        }
+    }
+    (uninstall, modify)
+}
+
 fn value(k: &RegKey, name: &str) -> String {
     let Ok(raw) = k.get_raw_value(name) else {
         return String::new();
@@ -198,7 +239,8 @@ pub fn desktop() -> Vec<App> {
                 continue;
             };
             let name = value(&k, "DisplayName");
-            let command = value(&k, "UninstallString");
+            let windows_installer = flag(&k, "WindowsInstaller");
+            let (command, modify) = installer_commands(&k, &key, windows_installer);
             if name.trim().is_empty()
                 || flag(&k, "SystemComponent")
                 || !value(&k, "ParentKeyName").is_empty()
@@ -210,7 +252,7 @@ pub fn desktop() -> Vec<App> {
                 user,
                 wow,
                 key,
-                windows_installer: flag(&k, "WindowsInstaller"),
+                windows_installer,
                 name,
                 command,
                 publisher: value(&k, "Publisher"),
@@ -221,11 +263,7 @@ pub fn desktop() -> Vec<App> {
                 source: value(&k, "InstallSource"),
                 icon: value(&k, "DisplayIcon"),
                 site: value(&k, "URLInfoAbout"),
-                modify: if flag(&k, "NoModify") {
-                    String::new()
-                } else {
-                    value(&k, "ModifyPath")
-                },
+                modify,
                 ..App::default()
             };
             entry.declared_location = !entry.location.is_empty();
@@ -525,6 +563,52 @@ pub fn desktop_size_jobs(apps: &[App]) -> Vec<DesktopSizeJob> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a writable Windows user registry for a volatile MSI fixture"]
+    fn desktop_inventory_recovers_msi_commands_from_the_product_code() {
+        let root = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(ROOT, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)
+            .unwrap();
+        let product = format!("{{3C0F5A18-BE76-4A3F-BD11-{:012X}}}", std::process::id());
+        let (key, disposition) = root
+            .create_subkey_with_options_flags(&product, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        assert!(matches!(disposition, REG_CREATED_NEW_KEY));
+        struct Fixture<'a>(&'a RegKey, &'a str);
+        impl Drop for Fixture<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.delete_subkey(self.1);
+            }
+        }
+        let _owned = Fixture(&root, &product);
+        key.set_value("DisplayName", &"SlopCleaner MSI command fixture")
+            .unwrap();
+        key.set_value("WindowsInstaller", &1u32).unwrap();
+        let find = || {
+            desktop()
+                .into_iter()
+                .find(|app| app.user && app.key == product)
+        };
+        let entry = find().unwrap();
+        assert_eq!(entry.command, format!("msiexec /X{product}"));
+        assert_eq!(entry.modify, format!("msiexec /I{product}"));
+        assert!(entry.registration_matches(false));
+        assert!(entry.registration_matches(true));
+        assert!(!entry.registration_absent());
+
+        key.set_value("NoModify", &1u32).unwrap();
+        assert!(find().unwrap().modify.is_empty());
+        assert!(!entry.registration_matches(true));
+        assert!(entry.registration_matches(false));
+        key.set_value("WindowsInstaller", &0u32).unwrap();
+        assert!(find().is_none());
+        assert!(!entry.registration_matches(false));
+        assert!(!entry.registration_absent());
+        drop(key);
+        root.delete_subkey(&product).unwrap();
+        assert!(entry.registration_absent());
+    }
 
     #[test]
     fn display_name_can_locate_only_an_unambiguous_program_directory() {

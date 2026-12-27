@@ -577,7 +577,9 @@ impl Ui {
                     Err(error) => {
                         message(self.h, &error, MB_ICONERROR);
                     }
-                    Ok(Completed) if !modify && app.package.is_empty() && !app.current() => {
+                    Ok(Completed)
+                        if !modify && app.package.is_empty() && app.registration_absent() =>
+                    {
                         self.cleanup(&app, result.scope)
                     }
                     Ok(StoreRemoved {
