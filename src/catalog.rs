@@ -1003,8 +1003,10 @@ mod tests {
 
     #[test]
     fn executable_location_recovers_a_named_parent_and_skips_shared_web_hosts() {
-        let fixture =
-            std::env::temp_dir().join(format!("SlopCleaner-location-host-{}", std::process::id()));
+        let fixture = std::env::temp_dir().join(format!(
+            "Saturn Uninstaller-location-host-{}",
+            std::process::id()
+        ));
         std::fs::create_dir(&fixture).unwrap();
         let product = fixture.join("Example Product");
         let support = product.join("Support");
@@ -1054,7 +1056,7 @@ mod tests {
         let parent = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(ROOT, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)
             .unwrap();
-        let key_name = format!("SlopCleaner-location-probe-{}", std::process::id());
+        let key_name = format!("Saturn Uninstaller-location-probe-{}", std::process::id());
         let (key, disposition) = parent
             .create_subkey_with_options_flags(&key_name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
             .unwrap();
@@ -1144,7 +1146,7 @@ mod tests {
             }
         }
         let _owned = Fixture(&root, &product);
-        key.set_value("DisplayName", &"SlopCleaner MSI command fixture")
+        key.set_value("DisplayName", &"Saturn Uninstaller MSI command fixture")
             .unwrap();
         key.set_value("WindowsInstaller", &1u32).unwrap();
         let find = || {
@@ -1192,8 +1194,10 @@ mod tests {
 
     #[test]
     fn display_name_can_locate_only_an_unambiguous_program_directory() {
-        let root =
-            std::env::temp_dir().join(format!("SlopCleaner-locations-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "Saturn Uninstaller-locations-{}",
+            std::process::id()
+        ));
         std::fs::create_dir(&root).unwrap();
         let program = root.join("Example-App");
         let other = root.join("Example App");
@@ -1215,7 +1219,8 @@ mod tests {
 
     #[test]
     fn desktop_size_counts_distinct_install_and_data_roots_once() {
-        let fixture = std::env::temp_dir().join(format!("SlopCleaner-size-{}", std::process::id()));
+        let fixture =
+            std::env::temp_dir().join(format!("Saturn Uninstaller-size-{}", std::process::id()));
         std::fs::create_dir(&fixture).unwrap();
         let install = fixture.join("Example App");
         let data = fixture.join("Publisher").join("Example App");
@@ -1257,8 +1262,10 @@ mod tests {
 
     #[test]
     fn desktop_size_recovers_versionless_data_and_checks_external_installations() {
-        let fixture =
-            std::env::temp_dir().join(format!("SlopCleaner-size-alias-{}", std::process::id()));
+        let fixture = std::env::temp_dir().join(format!(
+            "Saturn Uninstaller-size-alias-{}",
+            std::process::id()
+        ));
         std::fs::create_dir(&fixture).unwrap();
         let install = fixture.join("Installed");
         let alias = fixture.join("ExampleProduct");
@@ -1323,8 +1330,10 @@ mod tests {
 
     #[test]
     fn desktop_size_finds_the_matching_child_of_a_product_folder() {
-        let fixture =
-            std::env::temp_dir().join(format!("SlopCleaner-size-child-{}", std::process::id()));
+        let fixture = std::env::temp_dir().join(format!(
+            "Saturn Uninstaller-size-child-{}",
+            std::process::id()
+        ));
         std::fs::create_dir(&fixture).unwrap();
         let group = fixture.join("Example");
         let child = group.join("Product Suite");
@@ -1623,7 +1632,11 @@ pub fn export(path: &Path, rows: &[&App]) -> io::Result<()> {
     let (generated, machine) = report_origin();
     let title = text(Text::InstalledPrograms).replacen("%s", "Software", 1);
     let subtitle = text(Text::GeneratedByOn)
-        .replacen("%s", concat!("SlopCleaner ", env!("CARGO_PKG_VERSION")), 1)
+        .replacen(
+            "%s",
+            concat!("Saturn Uninstaller ", env!("CARGO_PKG_VERSION")),
+            1,
+        )
         .replacen("%s", &generated, 1);
     let mut html = format!(
         r#"<!doctype html>

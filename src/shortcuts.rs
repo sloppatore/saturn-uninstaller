@@ -247,12 +247,12 @@ mod tests {
         let output = crate::catalog::powershell(
             r#"$ErrorActionPreference='Stop'
             $shell=New-Object -ComObject WScript.Shell
-            $link=$shell.CreateShortcut($env:SLOPCLEANER_TEST_LINK)
-            $link.TargetPath=$env:SLOPCLEANER_TEST_TARGET
+            $link=$shell.CreateShortcut($env:SATURN_UNINSTALLER_TEST_LINK)
+            $link.TargetPath=$env:SATURN_UNINSTALLER_TEST_TARGET
             $link.Save()"#,
         )
-        .env("SLOPCLEANER_TEST_LINK", link)
-        .env("SLOPCLEANER_TEST_TARGET", target)
+        .env("SATURN_UNINSTALLER_TEST_LINK", link)
+        .env("SATURN_UNINSTALLER_TEST_TARGET", target)
         .output()
         .unwrap();
         assert!(
@@ -264,7 +264,8 @@ mod tests {
 
     #[test]
     fn shortcut_reader_preserves_missing_targets_and_rejects_retargeting() {
-        let dir = std::env::temp_dir().join(format!("SlopCleaner-link-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("Saturn Uninstaller-link-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let target = dir.join("old.exe");
         let path = dir.join("example.lnk");

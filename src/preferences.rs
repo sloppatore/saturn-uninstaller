@@ -2,7 +2,9 @@ use crate::locale;
 use std::{io, time::SystemTime};
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
-const ROOT: &str = r"Software\SlopCleaner";
+const ROOT: &str = r"Software\Saturn Uninstaller";
+// Read the former location until the renamed app saves its own preferences.
+const LEGACY_ROOT: &str = r"Software\SlopCleaner";
 pub const DEFAULT_WIDTHS: [i32; 2] = [70, 110];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,8 +34,12 @@ impl Default for Preferences {
 
 impl Preferences {
     pub fn load() -> Self {
-        RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey(ROOT)
+        Self::read_from(&RegKey::predef(HKEY_CURRENT_USER), ROOT, LEGACY_ROOT)
+    }
+
+    fn read_from(root: &RegKey, current: &str, legacy: &str) -> Self {
+        root.open_subkey(current)
+            .or_else(|_| root.open_subkey(legacy))
             .map_or_else(|_| Self::default(), |key| Self::read(&key))
     }
 
@@ -102,12 +108,58 @@ mod tests {
     use winreg::enums::{KEY_ALL_ACCESS, REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE};
 
     #[test]
+    #[ignore = "requires a writable user registry for a volatile preference migration fixture"]
+    fn renamed_app_reads_previous_preferences_and_prefers_its_new_settings() {
+        let parent = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags("Software", KEY_ALL_ACCESS)
+            .unwrap();
+        let name = format!("SaturnUninstaller-migration-test-{}", std::process::id());
+        let (root, result) = parent
+            .create_subkey_with_options_flags(&name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        assert!(matches!(result, REG_CREATED_NEW_KEY));
+        struct Owned<'a>(&'a RegKey, String);
+        impl Drop for Owned<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.delete_subkey_all(&self.1);
+            }
+        }
+        let _owned = Owned(&parent, name);
+        let old = root
+            .create_subkey_with_options_flags("Old", REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap()
+            .0;
+        let previous = Preferences {
+            theme: 26,
+            sort: 1,
+            ascending: true,
+            widths: [90, 130],
+            position: Some([100, 200]),
+            previous_run: 123,
+            ..Preferences::default()
+        };
+        previous.write(&old, Some(previous.previous_run)).unwrap();
+        assert_eq!(Preferences::read_from(&root, "New", "Old"), previous);
+        let new = root
+            .create_subkey_with_options_flags("New", REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap()
+            .0;
+        let current = Preferences {
+            theme: 25,
+            ..previous
+        };
+        current.write(&new, Some(current.previous_run)).unwrap();
+        assert_eq!(Preferences::read_from(&root, "New", "Old"), current);
+        assert_eq!(Preferences::read(&old).theme, 26);
+    }
+
+    #[test]
     #[ignore = "requires a writable Windows user registry for a volatile preference fixture"]
     fn saves_preferences_and_reads_older_or_invalid_settings() {
         let root = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags("Software", KEY_ALL_ACCESS)
             .unwrap();
-        let name = format!("SlopCleaner-preferences-test-{}", std::process::id());
+        let name = format!("Saturn Uninstaller-preferences-test-{}", std::process::id());
         let (key, result) = root
             .create_subkey_with_options_flags(&name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
             .unwrap();

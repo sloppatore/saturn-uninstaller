@@ -2091,7 +2091,7 @@ mod tests {
     #[test]
     fn verification_keeps_present_files_and_rejects_an_invalid_registry_check() {
         let directory =
-            std::env::temp_dir().join(format!("SlopCleaner-verify-{}", std::process::id()));
+            std::env::temp_dir().join(format!("Saturn Uninstaller-verify-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         struct OwnedDirectory(PathBuf);
         impl Drop for OwnedDirectory {
@@ -2333,7 +2333,7 @@ mod tests {
         let root = hive(true)
             .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE)
             .unwrap();
-        let fixture = format!("SlopCleaner-msi-{}", std::process::id());
+        let fixture = format!("Saturn Uninstaller-msi-{}", std::process::id());
         let (key, disposition) = root
             .create_subkey_with_options_flags(&fixture, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
             .unwrap();
@@ -2376,7 +2376,7 @@ mod tests {
         let root = hive(true)
             .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE)
             .unwrap();
-        let fixture = format!("SlopCleaner-msi-context-{}", std::process::id());
+        let fixture = format!("Saturn Uninstaller-msi-context-{}", std::process::id());
         let (key, disposition) = root
             .create_subkey_with_options_flags(&fixture, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
             .unwrap();
@@ -2540,7 +2540,8 @@ mod tests {
     #[test]
     #[ignore = "requires a writable Windows user registry for a volatile fixture"]
     fn software_scan_finds_nested_program_keys_and_values_without_shared_branches() {
-        let parent = std::env::temp_dir().join(format!("slopcleaner-scan-{}", std::process::id()));
+        let parent =
+            std::env::temp_dir().join(format!("saturn-uninstaller-scan-{}", std::process::id()));
         fs::create_dir(&parent).unwrap();
         let path = parent.join("Example Product");
         fs::create_dir(&path).unwrap();
@@ -2552,7 +2553,7 @@ mod tests {
         let root = hive(true)
             .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE)
             .unwrap();
-        let name = format!("SlopCleaner-scan-{}", std::process::id());
+        let name = format!("Saturn Uninstaller-scan-{}", std::process::id());
         let (key, disposition) = root
             .create_subkey_with_options_flags(&name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
             .unwrap();
@@ -2642,8 +2643,10 @@ mod tests {
 
     #[test]
     fn recognizes_dangling_registry_paths_after_install_directory_is_removed() {
-        let parent =
-            std::env::temp_dir().join(format!("slopcleaner-registry-path-{}", std::process::id()));
+        let parent = std::env::temp_dir().join(format!(
+            "saturn-uninstaller-registry-path-{}",
+            std::process::id()
+        ));
         fs::create_dir(&parent).unwrap();
         let path = parent.join("Program");
         fs::create_dir(&path).unwrap();
@@ -2664,8 +2667,10 @@ mod tests {
 
     #[test]
     fn inferred_installation_requires_a_product_name_and_an_existing_executable() {
-        let fixture =
-            std::env::temp_dir().join(format!("SlopCleaner-inferred-{}", std::process::id()));
+        let fixture = std::env::temp_dir().join(format!(
+            "Saturn Uninstaller-inferred-{}",
+            std::process::id()
+        ));
         fs::create_dir(&fixture).unwrap();
         let install = fixture.join("Example-Tool");
         fs::create_dir(&install).unwrap();
@@ -2695,8 +2700,10 @@ mod tests {
 
     #[test]
     fn document_data_reviews_a_nested_product_without_deleting_its_siblings() {
-        let documents =
-            std::env::temp_dir().join(format!("SlopCleaner-documents-{}", std::process::id()));
+        let documents = std::env::temp_dir().join(format!(
+            "Saturn Uninstaller-documents-{}",
+            std::process::id()
+        ));
         fs::create_dir(&documents).unwrap();
         let parent = documents.join("Example");
         let target = parent.join("Product Suite");
@@ -2784,7 +2791,7 @@ mod tests {
             .unwrap();
             let review = RefCell::new(Review {
                 app: App {
-                    name: "SlopCleaner Test Fixture".into(),
+                    name: "Saturn Uninstaller Test Fixture".into(),
                     key: "TestFixture".into(),
                     ..App::default()
                 },
@@ -2860,7 +2867,8 @@ mod tests {
     #[test]
     fn locked_files_are_deferred_before_their_parent() {
         use std::os::windows::fs::OpenOptionsExt;
-        let root = std::env::temp_dir().join(format!("SlopCleaner-files-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("Saturn Uninstaller-files-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let locked = root.join("locked.txt");
         let free = root.join("free.txt");
@@ -2897,7 +2905,7 @@ mod tests {
         let root = hive(true)
             .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE)
             .unwrap();
-        let name = format!("SlopCleaner-tree-test-{}", std::process::id());
+        let name = format!("Saturn Uninstaller-tree-test-{}", std::process::id());
         let (key, disposition) = root
             .create_subkey_with_options_flags(&name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
             .unwrap();
@@ -2931,7 +2939,7 @@ mod tests {
         let root = hive(true)
             .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE)
             .unwrap();
-        let name = format!("SlopCleaner-test-{}", std::process::id());
+        let name = format!("Saturn Uninstaller-test-{}", std::process::id());
         let (key, disposition) = root
             .create_subkey_with_options_flags(&name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
             .unwrap();

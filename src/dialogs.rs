@@ -281,7 +281,7 @@ mod tests {
         unsafe {
             let template = prompt_template(true, 90, false);
             let prompt = Prompt {
-                title: "SlopCleaner",
+                title: "Saturn Uninstaller",
                 text: "A test question",
                 question: true,
                 default_no: true,

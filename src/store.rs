@@ -220,8 +220,8 @@ mod tests {
     #[test]
     fn windows_reports_absence_for_a_missing_store_family() {
         let identity = Identity::new(
-            "SlopCleaner.FixtureNeverInstalled_1.0.0.0_x64__abcdefghijkl1",
-            "SlopCleaner.FixtureNeverInstalled_abcdefghijkl1",
+            "SaturnUninstaller.FixtureNeverInstalled_1.0.0.0_x64__abcdefghijkl1",
+            "SaturnUninstaller.FixtureNeverInstalled_abcdefghijkl1",
         )
         .unwrap();
         assert!(identity.can_clean().unwrap());
@@ -254,8 +254,8 @@ function Remove-AppxPackage {
 }
 "#;
         let identity = Identity::new(
-            "SlopCleaner.FixtureNeverInstalled_1.0.0.0_x64__abcdefghijkl1",
-            "SlopCleaner.FixtureNeverInstalled_abcdefghijkl1",
+            "SaturnUninstaller.FixtureNeverInstalled_1.0.0.0_x64__abcdefghijkl1",
+            "SaturnUninstaller.FixtureNeverInstalled_abcdefghijkl1",
         )
         .unwrap();
         for (case, expected_error) in [

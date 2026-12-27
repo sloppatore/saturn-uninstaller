@@ -129,7 +129,7 @@ fn registered_installer_runs_modify_and_uninstall_and_rejects_stale_entries() {
             KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
         )
         .unwrap();
-    let key_name = format!("SlopCleaner-command-fixture-{}", std::process::id());
+    let key_name = format!("Saturn Uninstaller-command-fixture-{}", std::process::id());
     let (registry, disposition) = parent
         .create_subkey_with_options_flags(&key_name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
         .unwrap();
@@ -164,7 +164,7 @@ fn registered_installer_runs_modify_and_uninstall_and_rejects_stale_entries() {
     let app = App {
         user: true,
         key: key_name.clone(),
-        name: "SlopCleaner installer test fixture".into(),
+        name: "Saturn Uninstaller installer test fixture".into(),
         command: command("uninstall.txt"),
         modify: command("modify.txt"),
         ..Default::default()
@@ -402,7 +402,10 @@ fn report() {
         .position(|row| row[0] == "Italiano")
         .unwrap();
     locale::select(italian);
-    let path = std::env::temp_dir().join(format!("slopcleaner-test-{}.html", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "saturn-uninstaller-test-{}.html",
+        std::process::id()
+    ));
     assert!(!path.exists());
     catalog::export(
         &path,
@@ -419,7 +422,7 @@ fn report() {
     std::fs::remove_file(path).unwrap();
     assert!(data.contains("&lt;Test &amp; Co&gt;"));
     assert!(data.contains(locale::word(italian, locale::Text::ProgramName as usize)));
-    assert!(data.contains(concat!("SlopCleaner ", env!("CARGO_PKG_VERSION"))));
+    assert!(data.contains(concat!("Saturn Uninstaller ", env!("CARGO_PKG_VERSION"))));
     assert!(data.contains("24.12.2026"));
     assert!(data.contains("<b>1</b>"));
     assert_eq!(data.matches("<th ").count(), 3);

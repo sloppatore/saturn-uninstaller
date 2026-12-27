@@ -174,7 +174,7 @@ mod tests {
         let root = hive(true)
             .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE)
             .unwrap();
-        let name = format!("SlopCleaner-appx-{}", std::process::id());
+        let name = format!("Saturn Uninstaller-appx-{}", std::process::id());
         let (key, disposition) = root
             .create_subkey_with_options_flags(&name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
             .unwrap();

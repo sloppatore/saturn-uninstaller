@@ -1,6 +1,6 @@
 [package]
-name = "slopcleaner"
-version = "0.1.10"
+name = "saturn-uninstaller"
+version = "0.2.0"
 edition = "2021"
 description = "Portable Windows uninstaller for desktop and Microsoft Store apps, written in Rust."
 license = "MIT"

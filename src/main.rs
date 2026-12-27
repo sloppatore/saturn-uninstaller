@@ -74,7 +74,7 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     }
 }
 fn message(h: HWND, s: &str, flags: u32) -> i32 {
-    dialogs::message(h, "SlopCleaner", s, flags)
+    dialogs::message(h, "Saturn Uninstaller", s, flags)
 }
 fn confirm(h: HWND, s: &str) -> bool {
     message(h, s, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
@@ -853,13 +853,13 @@ impl Ui {
             }
             29 => {
                 let title = locale::text(locale::Text::About)
-                    .replace("Geek Uninstaller", "SlopCleaner")
-                    .replace("GeekUninstaller", "SlopCleaner");
+                    .replace("Geek Uninstaller", "Saturn Uninstaller")
+                    .replace("GeekUninstaller", "Saturn Uninstaller");
                 dialogs::message(
                     self.h,
                     &title,
                     concat!(
-                        "SlopCleaner ",
+                        "Saturn Uninstaller ",
                         env!("CARGO_PKG_VERSION"),
                         "\nWindows application manager · Rust"
                     ),
@@ -867,7 +867,9 @@ impl Ui {
                 );
             }
             30 => {
-                if let Err(error) = actions::open("https://github.com/sloppatore/slopcleaner") {
+                if let Err(error) =
+                    actions::open("https://github.com/sloppatore/saturn-uninstaller")
+                {
                     message(self.h, &error, MB_ICONERROR);
                 }
             }
@@ -1757,7 +1759,7 @@ fn main() {
         let [x, y] = visible_window_origin(settings.position);
         locale::select(settings.language);
         let instance = GetModuleHandleW(null());
-        let class = wide("SlopCleanerMain");
+        let class = wide("SaturnUninstallerMain");
         let mut wc: WNDCLASSW = zeroed();
         wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = Some(proc);
@@ -1769,7 +1771,7 @@ fn main() {
         let h = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide(concat!("SlopCleaner ", env!("CARGO_PKG_VERSION"))).as_ptr(),
+            wide(concat!("Saturn Uninstaller ", env!("CARGO_PKG_VERSION"))).as_ptr(),
             MAIN_WINDOW_STYLE,
             x,
             y,
