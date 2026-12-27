@@ -14,6 +14,8 @@ use winreg::{enums::*, RegKey, RegValue};
 mod store_cleanup;
 
 type KeySnapshot = Vec<(String, u64)>;
+const MSI_USER_DATA: &str = r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData";
+const MSI_MACHINE_SID: &str = "S-1-5-18";
 
 #[derive(Clone, Debug)]
 enum Trace {
@@ -614,8 +616,7 @@ fn collect_msi_product(
             format!(r"{base}\{product_path}"),
         );
     }
-    let Ok(components) = user_data.open_subkey_with_flags("Components", KEY_READ | KEY_WOW64_64KEY)
-    else {
+    let Ok(components) = checked_key(user_data, "Components", KEY_WOW64_64KEY) else {
         return;
     };
     for component in components.enum_keys().flatten() {
@@ -625,8 +626,7 @@ fn collect_msi_product(
         if component.len() != 32 || !component.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             continue;
         }
-        let value = components
-            .open_subkey_with_flags(&component, KEY_READ | KEY_WOW64_64KEY)
+        let value = checked_key(&components, &component, KEY_WOW64_64KEY)
             .and_then(|key| key.get_raw_value(product));
         if let Ok(value) = value {
             traces.push(Trace::Value {
@@ -640,6 +640,95 @@ fn collect_msi_product(
     }
 }
 
+fn msi_context_has_no_product(code: &str, sid: &str) -> bool {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
+        MsiEnumProductsExW, MSIINSTALLCONTEXT_MACHINE, MSIINSTALLCONTEXT_USERMANAGED,
+        MSIINSTALLCONTEXT_USERUNMANAGED,
+    };
+    let code = wide(code);
+    let user = wide(sid);
+    let (context, user_sid) = if sid == MSI_MACHINE_SID {
+        (MSIINSTALLCONTEXT_MACHINE, null())
+    } else {
+        (
+            MSIINSTALLCONTEXT_USERMANAGED | MSIINSTALLCONTEXT_USERUNMANAGED,
+            user.as_ptr(),
+        )
+    };
+    let result = unsafe {
+        MsiEnumProductsExW(
+            code.as_ptr(),
+            user_sid,
+            context as u32,
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    result == ERROR_NO_MORE_ITEMS
+}
+
+fn registration_paths_absent(root: &RegKey, paths: &[&str]) -> bool {
+    paths.iter().all(|path| {
+        [KEY_WOW64_64KEY, KEY_WOW64_32KEY].into_iter().all(|view| {
+            root.open_subkey_with_flags(path, KEY_READ | view)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
+    })
+}
+
+fn secondary_msi_context_clear(code: &str, product: &str, sid: &str) -> bool {
+    if !msi_context_has_no_product(code, sid) {
+        return false;
+    }
+    let uninstall = format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{code}");
+    let classes = format!(r"Software\Classes\Installer\Products\{product}");
+    if sid == MSI_MACHINE_SID {
+        return registration_paths_absent(&hive(false), &[&uninstall, &classes]);
+    }
+    // Windows Installer can omit an unmanaged advertisement for another user.
+    // A readable profile hive gives us a separate check for that registration.
+    let Ok(profile) = checked_key(&RegKey::predef(HKEY_USERS), sid, KEY_WOW64_64KEY) else {
+        return false;
+    };
+    let advertised = format!(r"Software\Microsoft\Installer\Products\{product}");
+    registration_paths_absent(&profile, &[&uninstall, &classes, &advertised])
+}
+
+fn selected_msi_context<'a>(app: &App, current_user: Option<&'a str>) -> Option<&'a str> {
+    if app.user {
+        current_user
+    } else {
+        Some(MSI_MACHINE_SID)
+    }
+}
+
+fn collect_msi_contexts(
+    traces: &mut Vec<Trace>,
+    installer: &RegKey,
+    product: &str,
+    stop: &AtomicBool,
+    eligible: impl Fn(&str) -> bool,
+) {
+    for sid in installer.enum_keys().flatten() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(parts) = sid.strip_prefix("S-1-") else {
+            continue;
+        };
+        if !parts.split('-').all(|number| number.parse::<u64>().is_ok()) || !eligible(&sid) {
+            continue;
+        }
+        if let Ok(context) = checked_key(installer, &sid, KEY_WOW64_64KEY) {
+            let base = format!(r"{MSI_USER_DATA}\{sid}");
+            collect_msi_product(traces, &context, &base, product, stop);
+        }
+    }
+}
+
 fn add_msi_traces(traces: &mut Vec<Trace>, app: &App, stop: &AtomicBool) {
     if !app.windows_installer {
         return;
@@ -647,17 +736,35 @@ fn add_msi_traces(traces: &mut Vec<Trace>, app: &App, stop: &AtomicBool) {
     let Some(product) = packed_product_code(&app.key) else {
         return;
     };
-    let sid = if app.user {
-        let Some(sid) = current_user_sid() else {
-            return;
-        };
-        sid
-    } else {
-        "S-1-5-18".to_owned()
+    let user = current_user_sid();
+    let Some(selected) = selected_msi_context(app, user.as_deref()) else {
+        return;
     };
-    let base = format!(r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData\{sid}");
-    if let Ok(root) = hive(false).open_subkey_with_flags(&base, KEY_READ | KEY_WOW64_64KEY) {
-        collect_msi_product(traces, &root, &base, &product, stop);
+    if let Ok(root) = checked_key(&hive(false), MSI_USER_DATA, KEY_WOW64_64KEY) {
+        collect_msi_contexts(traces, &root, &product, stop, |sid| {
+            sid == selected || secondary_msi_context_clear(&app.key, &product, sid)
+        });
+    }
+}
+
+fn recheck_msi_context(app: &App, path: &str) -> Result<(), String> {
+    let Some((sid, _)) = path
+        .strip_prefix(MSI_USER_DATA)
+        .and_then(|path| path.strip_prefix('\\'))
+        .and_then(|path| path.split_once('\\'))
+    else {
+        return Ok(());
+    };
+    let Some(product) = packed_product_code(&app.key) else {
+        return Err("The Windows Installer product code is invalid.".into());
+    };
+    let user = current_user_sid();
+    if selected_msi_context(app, user.as_deref()) == Some(sid)
+        || secondary_msi_context_clear(&app.key, &product, sid)
+    {
+        Ok(())
+    } else {
+        Err("The Windows Installer context changed or could not be verified.".into())
     }
 }
 
@@ -745,6 +852,7 @@ impl Trace {
                 name,
                 expected,
             } => {
+                recheck_msi_context(app, path)?;
                 let key = hive(*user)
                     .open_subkey_with_flags(path, KEY_QUERY_VALUE | KEY_SET_VALUE | view)
                     .map_err(|error| error.to_string())?;
@@ -756,6 +864,7 @@ impl Trace {
                 path,
                 snapshot: expected,
             } => {
+                recheck_msi_context(app, path)?;
                 let root = hive(*user);
                 let key = checked_key(&root, path, *view).map_err(|e| e.to_string())?;
                 let current = key_snapshot(&key, *view).map_err(|e| e.to_string())?;
@@ -1491,6 +1600,62 @@ mod tests {
         remove_value(&shared, name, expected).unwrap();
         assert_eq!(shared.get_value::<String, _>(other).unwrap(), "shared.exe");
         assert!(key.open_subkey(format!(r"Products\{other}")).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires a writable Windows user registry for a volatile MSI fixture"]
+    fn msi_scan_reviews_only_eligible_contexts_for_the_exact_product() {
+        let root = hive(true)
+            .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE)
+            .unwrap();
+        let fixture = format!("SlopCleaner-msi-context-{}", std::process::id());
+        let (key, disposition) = root
+            .create_subkey_with_options_flags(&fixture, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        assert!(matches!(disposition, REG_CREATED_NEW_KEY));
+        let _owned = TestKey(&root, fixture);
+        let product = "76543210BA98FEDC1032547698BADCFE";
+        let other_profile = "S-1-5-21-555-555-555-1001";
+        let protected_profile = "S-1-5-21-555-555-555-1002";
+        for sid in [
+            MSI_MACHINE_SID,
+            other_profile,
+            protected_profile,
+            "not-a-sid",
+        ] {
+            let path = format!(r"{sid}\Products\{product}");
+            key.create_subkey_with_options_flags(&path, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+                .unwrap();
+        }
+        let mut traces = Vec::new();
+        let stop = AtomicBool::new(false);
+        collect_msi_contexts(&mut traces, &key, product, &stop, |sid| {
+            sid != protected_profile
+        });
+        assert_eq!(traces.len(), 2, "{traces:?}");
+        for sid in [MSI_MACHINE_SID, other_profile] {
+            assert!(traces.iter().any(|trace| {
+                matches!(trace, Trace::Key { path, .. }
+                    if path == &format!(r"{MSI_USER_DATA}\{sid}\Products\{product}"))
+            }));
+        }
+        stop.store(true, Ordering::Relaxed);
+        collect_msi_contexts(&mut traces, &key, product, &stop, |_| {
+            panic!("Scan was cancelled")
+        });
+        assert_eq!(traces.len(), 2);
+    }
+
+    #[test]
+    fn native_msi_check_distinguishes_a_missing_product_from_an_invalid_request() {
+        assert!(msi_context_has_no_product(
+            "{3C0F5A18-BE76-4A3F-BD11-5E0373D093A3}",
+            MSI_MACHINE_SID
+        ));
+        assert!(!msi_context_has_no_product(
+            "missing-product",
+            MSI_MACHINE_SID
+        ));
     }
 
     #[test]
