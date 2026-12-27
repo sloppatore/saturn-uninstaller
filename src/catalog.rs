@@ -1,0 +1,916 @@
+use std::{
+    collections::HashMap,
+    io,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use windows_sys::Win32::{
+    Foundation::{FILETIME, SYSTEMTIME},
+    Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_LONGDATE},
+    System::{
+        SystemInformation::GetLocalTime,
+        Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        WindowsProgramming::GetComputerNameW,
+    },
+    UI::Shell::StrFormatByteSizeW,
+};
+use winreg::{enums::*, RegKey};
+
+const ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+const FILETIME_EPOCH: u64 = 116_444_736_000_000_000;
+
+#[derive(Clone, Default)]
+pub struct App {
+    pub name: String,
+    pub publisher: String,
+    pub version: String,
+    pub size: u64,
+    pub date: String,
+    pub revision: u64,
+    pub command: String,
+    pub modify: String,
+    pub icon: String,
+    pub location: String,
+    pub declared_location: bool,
+    pub source: String,
+    pub site: String,
+    pub key: String,
+    pub windows_installer: bool,
+    pub user: bool,
+    pub wow: bool,
+    pub package: String,
+    pub family: String,
+    pub aumid: String,
+    pub logo: String,
+}
+impl App {
+    pub fn path(&self) -> String {
+        format!(r"{}\{}", ROOT, self.key)
+    }
+    pub fn hive(&self) -> RegKey {
+        RegKey::predef(if self.user {
+            HKEY_CURRENT_USER
+        } else {
+            HKEY_LOCAL_MACHINE
+        })
+    }
+    pub fn view(&self) -> u32 {
+        if self.wow {
+            KEY_WOW64_32KEY
+        } else {
+            KEY_WOW64_64KEY
+        }
+    }
+    pub fn registry(&self) -> String {
+        let base = if self.user {
+            "HKEY_CURRENT_USER"
+        } else {
+            "HKEY_LOCAL_MACHINE"
+        };
+        let path = if self.wow && !self.user {
+            self.path().replacen("Software", r"Software\WOW6432Node", 1)
+        } else {
+            self.path()
+        };
+        format!(r"{}\{}", base, path)
+    }
+    pub fn current(&self) -> bool {
+        self.registration_matches(false)
+    }
+    pub fn registration_matches(&self, modify: bool) -> bool {
+        !self.key.is_empty()
+            && !self.key.contains(['\\', '/', '\0'])
+            && self
+                .hive()
+                .open_subkey_with_flags(self.path(), KEY_READ | self.view())
+                .is_ok_and(|k| {
+                    value(&k, "DisplayName") == self.name
+                        && value(&k, "UninstallString") == self.command
+                        && (!modify
+                            || (!flag(&k, "NoModify") && value(&k, "ModifyPath") == self.modify))
+                })
+    }
+    pub fn remove_entry(&self) -> io::Result<()> {
+        if !self.current() {
+            return Err(io::Error::other("Registration changed. Refresh first."));
+        }
+        let root = self
+            .hive()
+            .open_subkey_with_flags(ROOT, KEY_READ | KEY_WRITE | self.view())?;
+        root.delete_subkey_all(&self.key)
+    }
+}
+fn value(k: &RegKey, name: &str) -> String {
+    let Ok(raw) = k.get_raw_value(name) else {
+        return String::new();
+    };
+    let value = <String as winreg::types::FromRegValue>::from_reg_value(&raw).unwrap_or_default();
+    if raw.vtype == REG_EXPAND_SZ {
+        expand_environment(&value).unwrap_or(value)
+    } else {
+        value
+    }
+}
+pub fn expand_environment(value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+    let source = crate::wide(value);
+    unsafe {
+        let length = ExpandEnvironmentStringsW(source.as_ptr(), std::ptr::null_mut(), 0);
+        if length == 0 {
+            return None;
+        }
+        let mut buffer = vec![0; length as usize];
+        let written = ExpandEnvironmentStringsW(source.as_ptr(), buffer.as_mut_ptr(), length);
+        (written > 0 && written <= length)
+            .then(|| String::from_utf16_lossy(&buffer[..written as usize - 1]))
+    }
+}
+fn flag(k: &RegKey, name: &str) -> bool {
+    k.get_value::<u32, _>(name).unwrap_or_default() != 0
+}
+// Geek 1.6.0.200 ignores EstimatedSize when either high bit is set.
+pub fn estimated_bytes(kib: u32) -> u64 {
+    if kib & 0xc0000000 != 0 {
+        0
+    } else {
+        u64::from(kib) * 1024
+    }
+}
+fn filetime_seconds(ticks: u64) -> u64 {
+    ticks.saturating_sub(FILETIME_EPOCH) / 10_000_000
+}
+
+pub fn last_run() -> u64 {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\SlopCleaner")
+        .and_then(|key| key.get_value("LastRunDate"))
+        .unwrap_or_default()
+}
+
+pub fn save_last_run() {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    if seconds != 0 {
+        if let Ok((key, _)) =
+            RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\SlopCleaner")
+        {
+            let _ = key.set_value("LastRunDate", &seconds);
+        }
+    }
+}
+
+pub fn recently_changed(app: &App, previous_run: u64) -> bool {
+    previous_run > 0 && app.revision > previous_run
+}
+pub fn icon_folder(icon: &str) -> Option<&Path> {
+    let raw = icon
+        .rsplit_once(',')
+        .filter(|(_, index)| index.trim().parse::<i32>().is_ok())
+        .map_or(icon, |(path, _)| path);
+    let path = Path::new(raw.trim().trim_matches('"'));
+    if !path.is_absolute()
+        || path.extension()?.to_str()?.eq_ignore_ascii_case("exe") == false
+        || !path.is_file()
+    {
+        return None;
+    }
+    path.parent()
+}
+pub fn desktop() -> Vec<App> {
+    let mut apps = Vec::new();
+    for (user, wow) in [(false, false), (false, true), (true, false)] {
+        let mut entry = App {
+            user,
+            wow,
+            ..App::default()
+        };
+        let Ok(root) = entry
+            .hive()
+            .open_subkey_with_flags(ROOT, KEY_READ | entry.view())
+        else {
+            continue;
+        };
+        for key in root.enum_keys().flatten() {
+            let Ok(k) = root.open_subkey_with_flags(&key, KEY_READ) else {
+                continue;
+            };
+            let name = value(&k, "DisplayName");
+            let command = value(&k, "UninstallString");
+            if name.trim().is_empty()
+                || flag(&k, "SystemComponent")
+                || !value(&k, "ParentKeyName").is_empty()
+                || command.is_empty()
+            {
+                continue;
+            }
+            entry = App {
+                user,
+                wow,
+                key,
+                windows_installer: flag(&k, "WindowsInstaller"),
+                name,
+                command,
+                publisher: value(&k, "Publisher"),
+                version: value(&k, "DisplayVersion"),
+                size: estimated_bytes(k.get_value::<u32, _>("EstimatedSize").unwrap_or_default()),
+                date: value(&k, "InstallDate"),
+                location: value(&k, "InstallLocation").trim_matches('"').into(),
+                source: value(&k, "InstallSource"),
+                icon: value(&k, "DisplayIcon"),
+                site: value(&k, "URLInfoAbout"),
+                modify: if flag(&k, "NoModify") {
+                    String::new()
+                } else {
+                    value(&k, "ModifyPath")
+                },
+                ..App::default()
+            };
+            entry.declared_location = !entry.location.is_empty();
+            if let Ok(info) = k.query_info() {
+                entry.revision = filetime_seconds(
+                    (u64::from(info.last_write_time.dwHighDateTime) << 32)
+                        | u64::from(info.last_write_time.dwLowDateTime),
+                );
+                if entry.date.is_empty() {
+                    let t = info.get_last_write_time_system();
+                    entry.date = format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay);
+                }
+            }
+            if entry.icon.is_empty() || entry.location.is_empty() {
+                if let Ok((exe, _)) = crate::actions::split_command(&entry.command) {
+                    let p = Path::new(exe);
+                    if p.is_absolute()
+                        && exe.as_bytes().get(1) == Some(&b':')
+                        && !exe.to_ascii_lowercase().contains("\\windows\\")
+                    {
+                        if entry.icon.is_empty() {
+                            entry.icon = exe.to_owned()
+                        }
+                        if entry.location.is_empty() {
+                            if let Some(dir) = p.parent() {
+                                entry.location = dir.to_string_lossy().into_owned()
+                            }
+                        }
+                    }
+                }
+            }
+            if entry.location.is_empty() {
+                if let Some(dir) = icon_folder(&entry.icon) {
+                    if dir.components().count() > 3
+                        && !dir.to_string_lossy().to_lowercase().contains("\\windows\\")
+                    {
+                        entry.location = dir.to_string_lossy().into_owned()
+                    }
+                }
+            }
+            apps.push(entry.clone());
+        }
+    }
+    recover_locations_by_name(&mut apps);
+    apps
+}
+
+fn name_key(name: &str) -> String {
+    name.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn local_real_directory(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    path.is_absolute()
+        && path.to_str().and_then(|path| path.as_bytes().get(1)) == Some(&b':')
+        && path.symlink_metadata().is_ok_and(|metadata| {
+            metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        })
+}
+
+fn install_directory_index(roots: &[PathBuf]) -> HashMap<String, Vec<PathBuf>> {
+    let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for root in roots {
+        if !local_real_directory(root) {
+            continue;
+        }
+        let Ok(entries) = root.read_dir() else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry
+                .file_name()
+                .to_str()
+                .filter(|name| name_component(name))
+                .map(name_key)
+            else {
+                continue;
+            };
+            let path = entry.path();
+            if name.len() < 3 || !local_real_directory(&path) {
+                continue;
+            }
+            let dirs = index.entry(name).or_default();
+            if !dirs.iter().any(|other| {
+                other
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy())
+            }) {
+                dirs.push(path);
+            }
+        }
+    }
+    index
+}
+
+fn location_by_name(index: &HashMap<String, Vec<PathBuf>>, app: &App) -> Option<PathBuf> {
+    let app_name = name_key(&app.name);
+    let unique = |name: &str| {
+        index
+            .get(name)
+            .filter(|paths| paths.len() == 1)
+            .map(|paths| paths[0].clone())
+    };
+    if let Some(paths) = index.get(&app_name) {
+        return (paths.len() == 1).then(|| paths[0].clone());
+    }
+    let suffix = app.version.trim();
+    if suffix.is_empty() {
+        return None;
+    }
+    let stem = app.name.strip_suffix(suffix)?.trim_end_matches([' ', '-']);
+    let stem = stem
+        .strip_suffix(" v")
+        .or_else(|| stem.strip_suffix(" V"))
+        .unwrap_or(stem);
+    if stem.len() < 3 {
+        return None;
+    }
+    unique(&name_key(stem))
+}
+
+fn recover_locations_by_name(apps: &mut [App]) {
+    let unresolved: Vec<_> = apps
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| !local_real_directory(Path::new(&app.location)))
+        .map(|(index, _)| index)
+        .collect();
+    if unresolved.is_empty() {
+        return;
+    }
+    let mut roots: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("Programs"));
+    }
+    let index = install_directory_index(&roots);
+    for slot in unresolved {
+        let app = &mut apps[slot];
+        if let Some(path) = location_by_name(&index, app) {
+            app.location = path.to_string_lossy().into_owned();
+            app.declared_location = false;
+        }
+    }
+}
+
+fn is_installation_subfolder(location: &str) -> bool {
+    let path = Path::new(location);
+    if location.as_bytes().get(1) != Some(&b':')
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ]
+    .iter()
+    .filter_map(std::env::var_os)
+    .any(|base| {
+        path.strip_prefix(base)
+            .is_ok_and(|rel| !rel.as_os_str().is_empty() && rel != Path::new("Programs"))
+    })
+}
+
+pub struct DesktopSizeJob {
+    pub index: usize,
+    roots: Vec<PathBuf>,
+}
+
+impl DesktopSizeJob {
+    pub fn measure(&self, stop: &AtomicBool) -> Option<u64> {
+        self.roots
+            .iter()
+            .try_fold(0u64, |sum, root| {
+                directory_bytes(root, stop).map(|size| sum.saturating_add(size))
+            })
+            .map(|size| size / 1024 * 1024)
+    }
+}
+
+pub(crate) fn name_component(name: &str) -> bool {
+    !name.is_empty()
+        && Path::new(name).components().count() == 1
+        && matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+        && !name.contains(['\\', '/', ':', '\0'])
+        && !name.ends_with(['.', ' '])
+        && ![
+            "microsoft",
+            "programs",
+            "packages",
+            "temp",
+            "documents",
+            "windows",
+            "common files",
+            "programdata",
+            "system",
+        ]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+fn sizing_roots(app: &App, owned: bool, data_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if owned && !app.location.is_empty() {
+        roots.push(PathBuf::from(&app.location));
+    }
+    if name_component(&app.name) {
+        for dir in data_dirs {
+            roots.push(dir.join(&app.name));
+            if name_component(&app.publisher) && !app.publisher.eq_ignore_ascii_case(&app.name) {
+                roots.push(dir.join(&app.publisher).join(&app.name));
+            }
+        }
+    }
+    use std::os::windows::fs::MetadataExt;
+    roots.retain(|root| {
+        root.to_str().and_then(|path| path.as_bytes().get(1)) == Some(&b':')
+            && root.is_absolute()
+            && root
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir() && metadata.file_attributes() & 0x400 == 0)
+    });
+    roots.sort_by_key(|root| root.components().count());
+    let mut seen: Vec<(String, PathBuf)> = Vec::new();
+    for root in roots {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let lowered = canonical
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase();
+        if !seen.iter().any(|(prefix, _)| {
+            lowered == *prefix
+                || lowered
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| tail.starts_with(['\\', '/']))
+        }) {
+            seen.push((lowered, root));
+        }
+    }
+    seen.into_iter().map(|(_, root)| root).collect()
+}
+
+pub fn desktop_size_jobs(apps: &[App]) -> Vec<DesktopSizeJob> {
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_RoamingAppData,
+    };
+    let data_dirs: Vec<_> = [
+        &FOLDERID_Documents,
+        &FOLDERID_RoamingAppData,
+        &FOLDERID_LocalAppData,
+        &FOLDERID_ProgramData,
+    ]
+    .into_iter()
+    .filter_map(crate::actions::known_folder)
+    .collect();
+    let mut locations = HashMap::new();
+    let mut names = HashMap::new();
+    for app in apps {
+        *locations
+            .entry(app.location.to_lowercase())
+            .or_insert(0usize) += 1;
+        *names.entry(app.name.to_lowercase()).or_insert(0usize) += 1;
+    }
+    apps.iter()
+        .enumerate()
+        .filter(|(_, app)| app.size == 0)
+        .filter_map(|(index, app)| {
+            let unique = locations.get(&app.location.to_lowercase()) == Some(&1)
+                && is_installation_subfolder(&app.location);
+            let app_data = if names.get(&app.name.to_lowercase()) == Some(&1) {
+                data_dirs.as_slice()
+            } else {
+                &[]
+            };
+            let roots = sizing_roots(app, unique, app_data);
+            (!roots.is_empty()).then_some(DesktopSizeJob { index, roots })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_name_can_locate_only_an_unambiguous_program_directory() {
+        let root =
+            std::env::temp_dir().join(format!("SlopCleaner-locations-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let program = root.join("Example-App");
+        let other = root.join("Example App");
+        std::fs::create_dir(&program).unwrap();
+        let app = App {
+            name: "Example App 1.2".into(),
+            version: "1.2".into(),
+            ..App::default()
+        };
+        let index = install_directory_index(std::slice::from_ref(&root));
+        assert_eq!(location_by_name(&index, &app), Some(program.clone()));
+        std::fs::create_dir(&other).unwrap();
+        let index = install_directory_index(std::slice::from_ref(&root));
+        assert!(location_by_name(&index, &app).is_none());
+        std::fs::remove_dir(&program).unwrap();
+        std::fs::remove_dir(&other).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn desktop_size_counts_distinct_install_and_data_roots_once() {
+        let fixture = std::env::temp_dir().join(format!("SlopCleaner-size-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let install = fixture.join("Example App");
+        let data = fixture.join("Publisher").join("Example App");
+        std::fs::create_dir(&install).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let installed_file = install.join("installed.bin");
+        let data_file = data.join("data.bin");
+        std::fs::write(&installed_file, [0u8; 1700]).unwrap();
+        std::fs::write(&data_file, [0u8; 500]).unwrap();
+        let app = App {
+            name: "Example App".into(),
+            publisher: "Publisher".into(),
+            location: install.to_string_lossy().into_owned(),
+            ..App::default()
+        };
+        let roots = sizing_roots(&app, true, std::slice::from_ref(&fixture));
+        let stop = AtomicBool::new(false);
+        let bytes: u64 = roots
+            .iter()
+            .map(|root| directory_bytes(root, &stop).unwrap())
+            .sum();
+        stop.store(true, Ordering::Relaxed);
+        assert!(directory_bytes(&fixture, &stop).is_none());
+        std::fs::remove_file(installed_file).unwrap();
+        std::fs::remove_file(data_file).unwrap();
+        std::fs::remove_dir(install).unwrap();
+        std::fs::remove_dir(&data).unwrap();
+        std::fs::remove_dir(data.parent().unwrap()).unwrap();
+        std::fs::remove_dir(fixture).unwrap();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(bytes, 2200);
+    }
+}
+
+pub fn package_bytes(app: &App, stop: &AtomicBool) -> Option<u64> {
+    let path = Path::new(&app.location);
+    let installation = if local_real_directory(path)
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        directory_bytes(path, stop)?
+    } else {
+        0
+    };
+    let mut total = installation;
+    if let Some(identity) = crate::store::Identity::from_app(app) {
+        if let Some(local) =
+            crate::actions::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
+        {
+            let data = local.join("Packages").join(identity.family);
+            if local_real_directory(&data) {
+                let already_counted = installation > 0
+                    && data
+                        .canonicalize()
+                        .ok()
+                        .zip(path.canonicalize().ok())
+                        .is_some_and(|(data, install)| data.starts_with(install));
+                if !already_counted {
+                    total = total.saturating_add(directory_bytes(&data, stop)?);
+                }
+            }
+        }
+    }
+    Some(total / 1024 * 1024)
+}
+
+fn directory_bytes(path: &Path, stop: &AtomicBool) -> Option<u64> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let mut stack = vec![path.to_owned()];
+    let mut size = 0u64;
+    while let Some(dir) = stack.pop() {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        if !dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        {
+            continue;
+        }
+        let Ok(entries) = dir.read_dir() else {
+            continue;
+        };
+        for item in entries.flatten() {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let Ok(m) = item.metadata() else { continue };
+            let attributes = m.file_attributes();
+            if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                    stack.push(item.path());
+                }
+            } else {
+                // Geek counts the logical size of file entries, including reparse files.
+                size = size.saturating_add(m.file_size())
+            }
+        }
+    }
+    Some(size)
+}
+pub fn powershell(script: &str) -> Command {
+    let system = std::env::var_os("SystemRoot").unwrap();
+    let mut cmd =
+        Command::new(PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+    cmd.creation_flags(0x08000000)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    cmd
+}
+pub fn store() -> Result<Vec<App>, String> {
+    let output=powershell(r#"$ErrorActionPreference='Stop'
+ [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+ $start=@{}
+ Get-StartApps -ErrorAction SilentlyContinue | ForEach-Object {
+  if($_.AppID -like '*!*') {
+   $family=($_.AppID -split '!',2)[0]
+   if(!$start.ContainsKey($family)){$start[$family]=$_}
+  }
+ }
+ Get-AppxPackage -PackageTypeFilter Main | Where-Object { !$_.NonRemovable -and !$_.IsFramework } | ForEach-Object {
+ $entry=$start[$_.PackageFamilyName]
+ $title=$entry.Name
+ $aumid=$entry.AppID
+ if(!$title){$title=$_.Name}
+ $dir=if($_.InstallLocation){Get-Item -LiteralPath $_.InstallLocation -ErrorAction SilentlyContinue}
+ $installed=if($dir){$dir.CreationTime}
+ $repository='Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Families'
+ try {
+  $key=[Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey("$repository\$($_.PackageFamilyName)\$($_.PackageFullName)")
+  if($key){
+   try {
+    $stamp=$key.GetValue('InstallTime')
+    if($stamp -is [long] -and $stamp -gt 0){$installed=[DateTime]::FromFileTime($stamp)}
+   } finally { $key.Close() }
+  }
+ } catch {}
+ $date=if($installed){$installed.ToString('yyyyMMdd',[Globalization.CultureInfo]::InvariantCulture)}else{''}
+ $revision=if($installed){$installed.ToFileTimeUtc()}else{0}
+ $logo=''
+ if($dir){
+  try{
+   [xml] $manifest=[IO.File]::ReadAllText([IO.Path]::Combine($dir.FullName,'AppxManifest.xml'))
+   $apps=@($manifest.Package.Applications.Application)
+   $application=if($aumid){$apps | Where-Object {$_.Id -eq ($aumid -split '!',2)[1]} | Select-Object -First 1}
+   if(!$application){$application=$apps | Select-Object -First 1}
+   if(!$aumid -and $application.Id){$aumid=$_.PackageFamilyName+'!'+$application.Id}
+   if($application){$logo=$application.VisualElements.Square44x44Logo}
+   if(!$logo){$logo=$manifest.Package.Properties.Logo}
+  }catch{}
+ }
+ (($title -replace '[\r\n\t]',' '),$_.PackageFullName,$_.PackageFamilyName,$_.InstallLocation,$_.Version,$date,$aumid,$logo,$revision -join [char]9)
+ }"#).output().map_err(|e|e.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    let mut apps = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let v: Vec<_> = line.split('\t').collect();
+        if v.len() == 9 {
+            apps.push(App {
+                name: v[0].into(),
+                package: v[1].into(),
+                family: v[2].into(),
+                location: v[3].into(),
+                version: v[4].into(),
+                date: v[5].into(),
+                revision: filetime_seconds(v[8].parse().unwrap_or_default()),
+                aumid: v[6].into(),
+                logo: v[7].into(),
+                ..App::default()
+            })
+        }
+    }
+    Ok(apps)
+}
+pub fn size(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    let mut amount = bytes as f64;
+    for unit in ["B", "KB", "MB", "GB", "TB"] {
+        if amount < 1024. || unit == "TB" {
+            let decimals = if amount >= 100. {
+                0
+            } else if amount >= 10. {
+                1
+            } else {
+                2
+            };
+            return format!("{amount:.decimals$} {unit}");
+        }
+        amount /= 1024.;
+    }
+    unreachable!()
+}
+pub fn date(s: &str) -> String {
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let m = s[4..6].parse::<usize>().unwrap();
+        if (1..=12).contains(&m) {
+            return format!("{} {}, {}", months[m - 1], &s[6..], &s[..4]);
+        }
+    }
+    s.into()
+}
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn report_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    let mut buffer = [0; 32];
+    let value = i64::try_from(bytes).unwrap_or(i64::MAX);
+    if unsafe { StrFormatByteSizeW(value, buffer.as_mut_ptr(), buffer.len() as u32) }.is_null() {
+        return size(bytes);
+    }
+    let len = buffer
+        .iter()
+        .position(|&part| part == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..len])
+}
+
+fn report_date(app: &App) -> String {
+    let date = &app.date;
+    if date.len() != 8 || !date.bytes().all(|byte| byte.is_ascii_digit()) {
+        return date.clone();
+    }
+    let mut time = String::new();
+    if !app.package.is_empty() && app.revision > 0 {
+        let ticks = app
+            .revision
+            .saturating_mul(10_000_000)
+            .saturating_add(FILETIME_EPOCH);
+        let file = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        let mut local = utc;
+        if unsafe {
+            FileTimeToSystemTime(&file, &mut utc) != 0
+                && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+        } {
+            time = format!(" {:02}:{:02}", local.wHour, local.wMinute);
+        }
+    }
+    format!("{}.{}.{}{}", &date[6..], &date[4..6], &date[..4], time)
+}
+
+fn report_origin() -> (String, String) {
+    let null = std::ptr::null();
+    let mut now: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut day = [0; 128];
+    let mut clock = [0; 64];
+    let mut machine = [0; 64];
+    let mut machine_len = machine.len() as u32;
+    let (day_len, clock_len, named) = unsafe {
+        GetLocalTime(&mut now);
+        (
+            GetDateFormatEx(
+                null,
+                DATE_LONGDATE,
+                &now,
+                null,
+                day.as_mut_ptr(),
+                day.len() as i32,
+                null,
+            ),
+            GetTimeFormatEx(null, 0, &now, null, clock.as_mut_ptr(), clock.len() as i32),
+            GetComputerNameW(machine.as_mut_ptr(), &mut machine_len) != 0,
+        )
+    };
+    let date = if day_len > 0 && clock_len > 0 {
+        format!(
+            "{} {}",
+            String::from_utf16_lossy(&day[..(day_len - 1) as usize]),
+            String::from_utf16_lossy(&clock[..(clock_len - 1) as usize])
+        )
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute
+        )
+    };
+    let name = if named {
+        String::from_utf16_lossy(&machine[..machine_len as usize])
+    } else {
+        String::new()
+    };
+    (date, name)
+}
+
+pub fn export(path: &Path, rows: &[&App]) -> io::Result<()> {
+    use crate::locale::{right_to_left, text, Text};
+
+    let direction = if right_to_left() { " dir=\"rtl\"" } else { "" };
+    let (generated, machine) = report_origin();
+    let title = text(Text::InstalledPrograms).replacen("%s", "Software", 1);
+    let subtitle = text(Text::GeneratedByOn)
+        .replacen("%s", concat!("SlopCleaner ", env!("CARGO_PKG_VERSION")), 1)
+        .replacen("%s", &generated, 1);
+    let mut html = format!(
+        r#"<!doctype html>
+<html{direction}><head><meta charset="utf-8"><title>{title}</title>
+<style>
+body {{ font: 8pt Tahoma, sans-serif; color: #000; background: #fff; }}
+h1 {{ font-size: 10pt; }}
+table {{ border-collapse: collapse; }}
+th {{ background: #ece9d8; font-weight: normal; height: 20px; }}
+th, td {{ padding: 4px; text-align: start; }}
+td {{ height: 34px; vertical-align: top; }}
+.program {{ width: 600px; }}
+.size {{ width: 80px; }}
+.date {{ width: 120px; text-align: end; }}
+</style></head>
+<body><h1>{title}</h1>
+<p>{subtitle}<br>{machine}</p>
+<table><thead><tr><th class="program">{program}</th><th class="size">{size}</th><th class="date">{date}</th></tr></thead><tbody>
+"#,
+        title = escape_html(&title),
+        subtitle = escape_html(&subtitle),
+        machine = escape_html(&machine),
+        program = escape_html(text(Text::ProgramName)),
+        size = escape_html(text(Text::Size)),
+        date = escape_html(text(Text::InstalledOn)),
+    );
+    let mut total = 0u64;
+    for app in rows {
+        let estimated_bytes = app.size / 1024 * 1024;
+        total = total.saturating_add(estimated_bytes);
+        html.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td class=\"date\">{}</td></tr>\n",
+            escape_html(&app.name),
+            escape_html(&report_size(estimated_bytes)),
+            escape_html(&report_date(app)),
+        ));
+    }
+    let total_size = if total > 0 {
+        report_size(total)
+    } else {
+        text(Text::Unknown).to_owned()
+    };
+    let footer = escape_html(text(Text::Total))
+        .replacen("%d", &format!("<b>{}</b>", rows.len()), 1)
+        .replacen("%s", &escape_html(&total_size), 1);
+    html.push_str(&format!(
+        "</tbody></table><hr><p>{footer}</p></body></html>\n"
+    ));
+    std::fs::write(path, html)
+}
