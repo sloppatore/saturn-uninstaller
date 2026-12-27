@@ -242,6 +242,7 @@ fn desktop_menu_contract() {
         ]
     );
     assert_eq!(labels(1), ["Export to HTML...", "-", "Exit"]);
+    assert_eq!(labels(28), ["About...", "Home Page"]);
 }
 #[test]
 fn store_menu_contract() {

@@ -18,7 +18,7 @@ Rows enter in a short cascade on startup and when switching lists.
 
 The HTML report uses the selected interface language and includes program names, sizes, installation dates, the total, the export time, and the computer name.
 
-SlopCleaner highlights entries added or changed since the previous run. It stores the last run time in your Windows user profile.
+SlopCleaner highlights entries added or changed since the previous run. It saves the selected theme, language, column widths, sorting, window position and last run time in your Windows user profile.
 
 SlopCleaner asks for Windows administrator approval when it starts so it can remove selected system-wide traces. Right-click an entry for its available actions. **Enter** asks for confirmation before starting the registered uninstaller or removing the current Windows user's Store package. SlopCleaner waits for a desktop uninstaller to exit before reviewing leftovers.
 

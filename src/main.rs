@@ -5,10 +5,12 @@ mod cleanup;
 mod dialogs;
 mod icons;
 mod locale;
+mod preferences;
 mod shortcuts;
 mod store;
 use catalog::App;
 use icons::{Icon, IconLoader};
+use preferences::{Preferences, DEFAULT_WIDTHS};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -82,6 +84,8 @@ const TOOLBAR_HEIGHT: i32 = 32;
 const HEAD: i32 = TOOLBAR_HEIGHT + 25;
 const STATUS_HEIGHT: i32 = 20;
 const MAIN_WINDOW_STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+const WINDOW_WIDTH: i32 = 570;
+const WINDOW_HEIGHT: i32 = 674;
 const SEARCH_BUTTON_WIDTH: i32 = 30;
 const LANG: &str = include_str!("lang.tsv");
 const MENUS: [usize; 4] = [1, 4, 18, 28];
@@ -237,6 +241,7 @@ struct Ui {
     job: Option<Receiver<InstallerResult>>,
     pending: Option<(App, bool)>,
     widths: [i32; 2],
+    position: Option<[i32; 2]>,
     drag: usize,
     anchor: usize,
     query: String,
@@ -269,7 +274,7 @@ fn menu_items(group: usize, store: bool) -> &'static [usize] {
         4 if store => &[5, 0, 15, 14, 17],
         4 => &[5, 6, 0, 7, 9, 0, 11, 12, 16, 13, 17],
         18 => &[19, 20, 0, 21, 22, 0, 23, 27],
-        28 => &[29],
+        28 => &[29, 30],
         _ => &[],
     }
 }
@@ -823,7 +828,7 @@ impl Ui {
             }
             21 => self.refresh(),
             22 => {
-                self.widths = [70, 110];
+                self.widths = DEFAULT_WIDTHS;
                 self.redraw()
             }
             24..=26 => {
@@ -840,6 +845,11 @@ impl Ui {
                     "SlopCleaner 0.1.0\nWindows application manager · Rust",
                     MB_ICONINFORMATION,
                 );
+            }
+            30 => {
+                if let Err(error) = actions::open("https://github.com/sloppatore/slopcleaner") {
+                    message(self.h, &error, MB_ICONERROR);
+                }
             }
             200..=299 if id - 200 < locale::rows().len() => {
                 self.lang = id - 200;
@@ -1459,6 +1469,22 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         return 0;
     }
     if msg == WM_DESTROY {
+        STATE.with(|state| {
+            if let Ok(state) = state.try_borrow() {
+                if let Some(ui) = state.as_ref() {
+                    let settings = Preferences {
+                        theme: ui.theme,
+                        language: ui.lang,
+                        sort: ui.sort,
+                        ascending: ui.asc,
+                        widths: ui.widths,
+                        position: window_position(h).or(ui.position),
+                        previous_run: ui.previous_run,
+                    };
+                    let _ = settings.save(ui.catalogs[0].is_some());
+                }
+            }
+        });
         PostQuitMessage(0);
         return 0;
     }
@@ -1485,6 +1511,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             match msg {
                 WM_PAINT => u.paint(),
                 WM_ERASEBKGND => return Some(1),
+                WM_MOVE => {
+                    if let Some(position) = window_position(h) {
+                        u.position = Some(position);
+                    }
+                }
                 WM_SIZE if w != SIZE_MINIMIZED as usize => {
                     u.position_search(x);
                     u.offset = u.offset.min(u.rows.len().saturating_sub(u.visible()));
@@ -1657,6 +1688,41 @@ unsafe fn key(msg: &MSG) -> bool {
         true
     })
 }
+fn window_position(window: HWND) -> Option<[i32; 2]> {
+    let mut bounds = rect(0, 0, 0, 0);
+    unsafe {
+        (IsIconic(window) == 0 && GetWindowRect(window, &mut bounds) != 0)
+            .then_some([bounds.left, bounds.top])
+    }
+}
+
+fn visible_window_origin(position: Option<[i32; 2]>) -> [i32; 2] {
+    position
+        .filter(|&[x, y]| {
+            let caption = rect(x, y, x.saturating_add(WINDOW_WIDTH), y.saturating_add(32));
+            unsafe {
+                let monitor = MonitorFromRect(&caption, MONITOR_DEFAULTTONULL);
+                let mut info: MONITORINFO = zeroed();
+                info.cbSize = size_of::<MONITORINFO>() as u32;
+                !monitor.is_null()
+                    && GetMonitorInfoW(monitor, &mut info) != 0
+                    && info
+                        .rcWork
+                        .right
+                        .min(caption.right)
+                        .saturating_sub(info.rcWork.left.max(x))
+                        >= 120
+                    && info
+                        .rcWork
+                        .bottom
+                        .min(caption.bottom)
+                        .saturating_sub(info.rcWork.top.max(y))
+                        >= 20
+            }
+        })
+        .unwrap_or([CW_USEDEFAULT; 2])
+}
+
 fn main() {
     match actions::require_elevation() {
         Ok(true) => {}
@@ -1668,6 +1734,9 @@ fn main() {
     }
     unsafe {
         SetProcessDPIAware();
+        let settings = Preferences::load();
+        let [x, y] = visible_window_origin(settings.position);
+        locale::select(settings.language);
         let instance = GetModuleHandleW(null());
         let class = wide("SlopCleanerMain");
         let mut wc: WNDCLASSW = zeroed();
@@ -1683,10 +1752,10 @@ fn main() {
             class.as_ptr(),
             wide("SlopCleaner 0.1.0").as_ptr(),
             MAIN_WINDOW_STYLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            570,
-            674,
+            x,
+            y,
+            WINDOW_WIDTH,
+            WINDOW_HEIGHT,
             null_mut(),
             null_mut(),
             instance,
@@ -1737,6 +1806,11 @@ fn main() {
             wide("Segoe UI").as_ptr(),
         );
         SendMessageW(edit, WM_SETFONT, font as _, 1);
+        let mut client = rect(0, 0, 0, 0);
+        GetClientRect(h, &mut client);
+        let column_space = (client.right - 117).max(112);
+        let size_width = settings.widths[0].min(column_space - 64);
+        let date_width = settings.widths[1].min(column_space - size_width);
         let mut ui = Ui {
             h,
             edit,
@@ -1756,24 +1830,25 @@ fn main() {
             catalog_animation: None,
             tracking_mouse: false,
             offset: 0,
-            sort: 2,
-            asc: false,
+            sort: settings.sort,
+            asc: settings.ascending,
             store: false,
             displayed_store: false,
-            theme: 24,
+            theme: settings.theme,
             dark: false,
-            lang: 0,
+            lang: settings.language,
             loads: [None, None],
             catalogs: [None, None],
             sizes: None,
             job: None,
             pending: None,
-            widths: [70, 110],
+            widths: [size_width, date_width],
+            position: window_position(h),
             drag: 0,
             anchor: 0,
             query: String::new(),
             search_open: false,
-            previous_run: catalog::last_run(),
+            previous_run: settings.previous_run,
         };
         ui.measure_menus();
         ui.theme();
@@ -1791,15 +1866,6 @@ fn main() {
                 DispatchMessageW(&msg);
             }
         }
-        STATE.with(|state| {
-            if state
-                .borrow()
-                .as_ref()
-                .is_some_and(|ui| ui.catalogs[0].is_some())
-            {
-                catalog::save_last_run();
-            }
-        });
     }
 }
 

@@ -183,26 +183,6 @@ fn filetime_seconds(ticks: u64) -> u64 {
     ticks.saturating_sub(FILETIME_EPOCH) / 10_000_000
 }
 
-pub fn last_run() -> u64 {
-    RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(r"Software\SlopCleaner")
-        .and_then(|key| key.get_value("LastRunDate"))
-        .unwrap_or_default()
-}
-
-pub fn save_last_run() {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    if seconds != 0 {
-        if let Ok((key, _)) =
-            RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\SlopCleaner")
-        {
-            let _ = key.set_value("LastRunDate", &seconds);
-        }
-    }
-}
-
 pub fn recently_changed(app: &App, previous_run: u64) -> bool {
     previous_run > 0 && app.revision > previous_run
 }
