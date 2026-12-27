@@ -1,6 +1,6 @@
 [package]
 name = "slopcleaner"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "Portable Windows uninstaller for desktop and Microsoft Store apps, written in Rust."
 license = "MIT"

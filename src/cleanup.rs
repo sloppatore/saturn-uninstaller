@@ -1434,9 +1434,13 @@ struct Review {
     progress: usize,
     scheduled: usize,
     requested: usize,
+    complete: bool,
+}
+
+struct ReviewDialog {
+    state: RefCell<Review>,
     dark: bool,
     brush: HBRUSH,
-    complete: bool,
 }
 
 unsafe fn insert(tree: HWND, parent: HTREEITEM, label: &str, checked: bool) -> HTREEITEM {
@@ -1540,12 +1544,46 @@ unsafe fn populate_tree(tree: HWND, review: &mut Review) {
 }
 
 unsafe extern "system" fn review_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        review_message(h, msg, w, l)
+    })) {
+        Ok(result) => result,
+        Err(_) => {
+            let ptr = GetWindowLongPtrW(h, USER_DATA) as *const ReviewDialog;
+            if let Some(dialog) = ptr.as_ref() {
+                if let Ok(mut review) = dialog.state.try_borrow_mut() {
+                    review.stop.store(true, Ordering::Relaxed);
+                    review.errors.push("The cleanup window stopped after an internal error. Refresh the list before trying again.".into());
+                }
+            }
+            EndDialog(h, -2);
+            1
+        }
+    }
+}
+
+unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
     if msg == WM_INITDIALOG {
         SetWindowLongPtrW(h, USER_DATA, l);
     }
-    let ptr = GetWindowLongPtrW(h, USER_DATA) as *const RefCell<Review>;
-    let Some(state) = ptr.as_ref() else { return 0 };
-    let Ok(mut review) = state.try_borrow_mut() else {
+    let ptr = GetWindowLongPtrW(h, USER_DATA) as *const ReviewDialog;
+    let Some(dialog) = ptr.as_ref() else { return 0 };
+    // These messages can arrive synchronously while updating controls. They must
+    // never depend on borrowing the mutable scan/removal state.
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(h, USER_DATA, 0);
+        return 0;
+    }
+    if dialog.dark && matches!(msg, WM_CTLCOLORDLG | WM_CTLCOLORSTATIC) {
+        SetTextColor(w as HDC, rgb(239));
+        SetBkColor(w as HDC, rgb(33));
+        return dialog.brush as _;
+    }
+    if msg == WM_DRAWITEM && l != 0 {
+        dialogs::draw_button(dialog.dark, &*(l as *const DRAWITEMSTRUCT));
+        return 1;
+    }
+    let Ok(mut review) = dialog.state.try_borrow_mut() else {
         return 0;
     };
     match msg {
@@ -1559,7 +1597,7 @@ unsafe extern "system" fn review_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 TVS_EX_DOUBLEBUFFER as _,
                 TVS_EX_DOUBLEBUFFER as _,
             );
-            if review.dark {
+            if dialog.dark {
                 let dark = 1u32;
                 DwmSetWindowAttribute(h, 20, &dark as *const _ as _, 4);
                 SetWindowTheme(tree, wide("DarkMode_Explorer").as_ptr(), null());
@@ -1570,15 +1608,6 @@ unsafe extern "system" fn review_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             set_text(GetDlgItem(h, STATUS), locale::text(locale::Text::Scanning));
             EnableWindow(GetDlgItem(h, FINISH), 0);
             SetTimer(h, TIMER, 80, None);
-            1
-        }
-        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC if review.dark => {
-            SetTextColor(w as HDC, rgb(239));
-            SetBkColor(w as HDC, rgb(33));
-            review.brush as _
-        }
-        WM_DRAWITEM if l != 0 => {
-            dialogs::draw_button(review.dark, &*(l as *const DRAWITEMSTRUCT));
             1
         }
         WM_NOTIFY
@@ -1868,26 +1897,28 @@ pub fn show(
             dwICC: ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS,
         });
         let template = dialog_template();
-        let review = RefCell::new(Review {
-            app: app.clone(),
-            forced_msi_context,
-            traces: Vec::new(),
-            entries: Vec::new(),
-            scan_result: Some(scan_result),
-            updates: None,
-            stop,
-            errors: Vec::new(),
-            progress: 0,
-            scheduled: 0,
-            requested: 0,
+        let review = ReviewDialog {
+            state: RefCell::new(Review {
+                app: app.clone(),
+                forced_msi_context,
+                traces: Vec::new(),
+                entries: Vec::new(),
+                scan_result: Some(scan_result),
+                updates: None,
+                stop,
+                errors: Vec::new(),
+                progress: 0,
+                scheduled: 0,
+                requested: 0,
+                complete: false,
+            }),
             dark,
             brush: if dark {
                 CreateSolidBrush(rgb(33))
             } else {
                 null_mut()
             },
-            complete: false,
-        });
+        };
         let result = DialogBoxIndirectParamW(
             GetModuleHandleW(null()),
             template.0.as_ptr() as _,
@@ -1895,10 +1926,10 @@ pub fn show(
             Some(review_proc),
             &review as *const _ as _,
         );
-        let review = review.into_inner();
         if !review.brush.is_null() {
             DeleteObject(review.brush);
         }
+        let review = review.state.into_inner();
         if result == -1 {
             message(owner, "Could not open the leftover review.", MB_ICONERROR);
         }
@@ -1912,6 +1943,105 @@ pub fn show(
 mod tests {
     use super::*;
     use crate::catalog::{current_user_sid, packed_product_code, MSI_MACHINE_SID, MSI_USER_DATA};
+
+    #[test]
+    fn cleanup_dialog_reentrant_paint_and_completion_use_native_controls() {
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS,
+            });
+            let (send, receive) = channel();
+            let dialog = ReviewDialog {
+                state: RefCell::new(Review {
+                    app: App {
+                        name: "Cleanup window regression fixture".into(),
+                        ..App::default()
+                    },
+                    forced_msi_context: None,
+                    traces: Vec::new(),
+                    entries: Vec::new(),
+                    scan_result: Some(receive),
+                    updates: None,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    errors: Vec::new(),
+                    progress: 0,
+                    scheduled: 0,
+                    requested: 0,
+                    complete: false,
+                }),
+                dark: true,
+                brush: CreateSolidBrush(rgb(33)),
+            };
+            let template = dialog_template();
+            let window = CreateDialogIndirectParamW(
+                GetModuleHandleW(null()),
+                template.0.as_ptr() as _,
+                null_mut(),
+                Some(review_proc),
+                &dialog as *const _ as _,
+            );
+            struct NativeWindow(HWND, HBRUSH);
+            impl Drop for NativeWindow {
+                fn drop(&mut self) {
+                    unsafe {
+                        DestroyWindow(self.0);
+                        DeleteObject(self.1);
+                    }
+                }
+            }
+            let owned = NativeWindow(window, dialog.brush);
+            assert!(!window.is_null(), "{}", std::io::Error::last_os_error());
+            send.send((0..17).map(|_| Trace::Registration).collect())
+                .unwrap();
+            SendMessageW(window, WM_TIMER, TIMER, 0);
+            assert_eq!(dialog.state.borrow().entries.len(), 17);
+            assert_ne!(IsWindowEnabled(GetDlgItem(window, FINISH)), 0);
+            let status = GetDlgItem(window, STATUS);
+            let dc = GetDC(status);
+            {
+                let _updating = dialog.state.borrow_mut();
+                // Native controls request colors synchronously during SetWindowText,
+                // tree insertion and EnableWindow, while the review is already borrowed.
+                assert_eq!(
+                    SendMessageW(window, WM_CTLCOLORSTATIC, dc as _, status as _),
+                    dialog.brush as _
+                );
+                assert_eq!(GetBkColor(dc), rgb(33));
+                assert_eq!(GetTextColor(dc), rgb(239));
+                assert_eq!(
+                    SendMessageW(window, WM_CTLCOLORDLG, dc as _, window as _),
+                    dialog.brush as _
+                );
+                SendMessageW(window, WM_TIMER, TIMER, 0);
+            }
+            ReleaseDC(status, dc);
+            let (updates, receiver) = channel();
+            {
+                let mut state = dialog.state.borrow_mut();
+                state.requested = 17;
+                state.updates = Some(receiver);
+            }
+            for _ in 0..17 {
+                updates
+                    .send(Update::Processed {
+                        label: "fixture only".into(),
+                        result: Removal::default(),
+                    })
+                    .unwrap();
+            }
+            updates.send(Update::Done).unwrap();
+            SendMessageW(window, WM_TIMER, TIMER, 0);
+            assert!(dialog.state.borrow().complete);
+            assert_eq!(dialog.state.borrow().progress, 17);
+            assert!(dialog.state.borrow().errors.is_empty());
+            assert_eq!(
+                GetWindowLongW(GetDlgItem(window, FINISH), GWL_STYLE) as u32 & WS_VISIBLE,
+                0
+            );
+            drop(owned);
+        }
+    }
 
     struct TestKey<'a>(&'a RegKey, String);
     impl Drop for TestKey<'_> {
@@ -2408,17 +2538,21 @@ mod tests {
                 progress: 0,
                 scheduled: 0,
                 requested: 0,
-                dark: false,
-                brush: null_mut(),
                 complete: false,
             });
+            let context = ReviewDialog {
+                state: review,
+                dark: false,
+                brush: null_mut(),
+            };
+            let review = &context.state;
             let template = dialog_template();
             let h = CreateDialogIndirectParamW(
                 GetModuleHandleW(null()),
                 template.0.as_ptr() as _,
                 null_mut(),
                 Some(review_proc),
-                &review as *const _ as _,
+                &context as *const _ as _,
             );
             assert!(!h.is_null(), "{}", io::Error::last_os_error());
             struct TestDialog(HWND);

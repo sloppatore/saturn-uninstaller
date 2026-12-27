@@ -1627,8 +1627,12 @@ unsafe fn key(msg: &MSG) -> bool {
         }
     }
     STATE.with(|cell| {
-        let mut state = cell.borrow_mut();
-        let u = state.as_mut().unwrap();
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return false;
+        };
+        let Some(u) = state.as_mut() else {
+            return false;
+        };
         let shift = GetKeyState(VK_SHIFT as _) < 0;
         let ctrl = GetKeyState(VK_CONTROL as _) < 0;
         let key = msg.wParam as u16;
