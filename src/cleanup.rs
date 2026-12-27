@@ -49,6 +49,12 @@ fn stamp(key: &RegKey) -> io::Result<u64> {
 }
 
 fn checked_key(root: &RegKey, path: &str, view: u32) -> io::Result<RegKey> {
+    if path.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid registry path.",
+        ));
+    }
     let key = root.open_subkey_with_options_flags(path, REG_OPTION_OPEN_LINK, KEY_READ | view)?;
     if key
         .get_raw_value("SymbolicLinkValue")
@@ -1094,6 +1100,35 @@ fn remove_value(key: &RegKey, name: &str, expected: &RegValue) -> Result<(), Str
 }
 
 impl Trace {
+    fn absent(&self, app: &App) -> io::Result<bool> {
+        fn missing<T>(result: io::Result<T>) -> io::Result<bool> {
+            match result {
+                Ok(_) => Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+                Err(error) => Err(error),
+            }
+        }
+        match self {
+            Self::Folder { path, .. } => missing(path.symlink_metadata()),
+            Self::Shortcut(link) => missing(link.path.symlink_metadata()),
+            Self::Registration => Ok(app.registration_absent()),
+            Self::Key {
+                user, view, path, ..
+            } => missing(checked_key(&hive(*user), path, *view)),
+            Self::Value {
+                user,
+                view,
+                path,
+                name,
+                ..
+            } => match checked_key(&hive(*user), path, *view) {
+                Ok(key) => missing(key.get_raw_value(name)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
     fn file_system(&self) -> bool {
         matches!(self, Self::Folder { .. } | Self::Shortcut(_))
     }
@@ -1418,8 +1453,33 @@ fn dialog_template() -> Template {
 }
 
 enum Update {
-    Processed { label: String, result: Removal },
-    Done,
+    Processed {
+        label: String,
+        result: Removal,
+    },
+    Done {
+        remaining: Vec<Trace>,
+        verification_errors: Vec<String>,
+    },
+}
+
+fn verify_traces(app: &App, traces: Vec<Trace>) -> Update {
+    let mut remaining = Vec::new();
+    let mut verification_errors = Vec::new();
+    for trace in traces {
+        match trace.absent(app) {
+            Ok(true) => (),
+            Ok(false) => remaining.push(trace),
+            Err(error) => {
+                verification_errors.push(format!("Could not verify {}\n{error}", trace.label(app)));
+                remaining.push(trace);
+            }
+        }
+    }
+    Update::Done {
+        remaining,
+        verification_errors,
+    }
 }
 
 struct Review {
@@ -1487,6 +1547,8 @@ unsafe fn set_text(h: HWND, text: &str) {
 }
 
 unsafe fn populate_tree(tree: HWND, review: &mut Review) {
+    SendMessageW(tree, WM_SETREDRAW, 0, 0);
+    SendMessageW(tree, TVM_DELETEITEM, 0, TVI_ROOT as _);
     let count = review
         .traces
         .iter()
@@ -1541,6 +1603,8 @@ unsafe fn populate_tree(tree: HWND, review: &mut Review) {
             SendMessageW(tree, TVM_EXPAND, TVE_EXPAND as _, group as _);
         }
     }
+    SendMessageW(tree, WM_SETREDRAW, 1, 0);
+    InvalidateRect(tree, null(), 1);
 }
 
 unsafe extern "system" fn review_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
@@ -1583,6 +1647,38 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
         dialogs::draw_button(dialog.dark, &*(l as *const DRAWITEMSTRUCT));
         return 1;
     }
+    if dialog.dark && msg == WM_NOTIFY && l != 0 {
+        let source = (*(l as *const NMHDR)).hwndFrom;
+        let code = (*(l as *const NMHDR)).code;
+        if source == GetDlgItem(h, TREE) && code == NM_CUSTOMDRAW {
+            let draw = &mut *(l as *mut NMTVCUSTOMDRAW);
+            if draw.nmcd.dwDrawStage == CDDS_PREPAINT {
+                SetWindowLongPtrW(
+                    h,
+                    DWLP_MSGRESULT as _,
+                    (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as _,
+                );
+                return 1;
+            }
+            if draw.nmcd.dwDrawStage == CDDS_POSTPAINT {
+                let mut bounds = zeroed();
+                GetClientRect(source, &mut bounds);
+                let border = CreateSolidBrush(rgb(55));
+                FrameRect(draw.nmcd.hdc, &bounds, border);
+                DeleteObject(border);
+                SetWindowLongPtrW(h, DWLP_MSGRESULT as _, CDRF_DODEFAULT as _);
+                return 1;
+            }
+            if draw.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
+                draw.clrTextBk = rgb(33);
+                draw.clrText = rgb(239);
+                SetBkColor(draw.nmcd.hdc, rgb(33));
+                SetTextColor(draw.nmcd.hdc, rgb(239));
+                SetWindowLongPtrW(h, DWLP_MSGRESULT as _, CDRF_NEWFONT as _);
+                return 1;
+            }
+        }
+    }
     let Ok(mut review) = dialog.state.try_borrow_mut() else {
         return 0;
     };
@@ -1600,9 +1696,31 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
             if dialog.dark {
                 let dark = 1u32;
                 DwmSetWindowAttribute(h, 20, &dark as *const _ as _, 4);
-                SetWindowTheme(tree, wide("DarkMode_Explorer").as_ptr(), null());
+                // Native theme rendering can paint light label rectangles even
+                // when the tree background is dark. Use explicit item colors.
+                SetWindowTheme(tree, wide("").as_ptr(), wide("").as_ptr());
+                SetWindowLongW(
+                    tree,
+                    GWL_EXSTYLE,
+                    GetWindowLongW(tree, GWL_EXSTYLE) & !(WS_EX_CLIENTEDGE as i32),
+                );
+                SetWindowLongW(
+                    tree,
+                    GWL_STYLE,
+                    GetWindowLongW(tree, GWL_STYLE) & !(WS_BORDER as i32),
+                );
+                SetWindowPos(
+                    tree,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
                 SendMessageW(tree, TVM_SETBKCOLOR, 0, rgb(33) as _);
                 SendMessageW(tree, TVM_SETTEXTCOLOR, 0, rgb(239) as _);
+                SendMessageW(tree, TVM_SETLINECOLOR, 0, rgb(65) as _);
             }
             set_text(h, &review.app.name);
             set_text(GetDlgItem(h, STATUS), locale::text(locale::Text::Scanning));
@@ -1686,6 +1804,7 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                 return 1;
             }
             let app = review.app.clone();
+            let reviewed_traces = review.traces.clone();
             let forced_msi_context = review.forced_msi_context.clone();
             let stop = Arc::clone(&review.stop);
             let (send, recv) = channel();
@@ -1706,7 +1825,7 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                             label: app.name.clone(),
                             result: Removal::failed(error),
                         });
-                        let _ = send.send(Update::Done);
+                        let _ = send.send(verify_traces(&app, reviewed_traces));
                         return;
                     }
                 }
@@ -1725,7 +1844,7 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                         return;
                     }
                 }
-                let _ = send.send(Update::Done);
+                let _ = send.send(verify_traces(&app, reviewed_traces));
             });
             1
         }
@@ -1779,7 +1898,12 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                                 .push(format!("{label}\n{}", result.errors.join("\n")));
                         }
                     }
-                    Update::Done => {
+                    Update::Done {
+                        remaining,
+                        verification_errors,
+                    } => {
+                        review.traces = remaining;
+                        review.errors.extend(verification_errors);
                         done = true;
                         break;
                     }
@@ -1801,10 +1925,14 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                 ShowWindow(GetDlgItem(h, STATUS), SW_SHOW);
                 let mut status = if review.stop.load(Ordering::Relaxed) {
                     "Removal stopped".to_owned()
-                } else if review.errors.is_empty() && review.requested == review.traces.len() {
+                } else if review.errors.is_empty()
+                    && review.traces.is_empty()
+                    && review.progress == review.requested
+                    && review.scheduled == 0
+                {
                     locale::text(locale::Text::AllRemoved).to_owned()
                 } else if review.errors.is_empty() {
-                    "Selected traces removed".to_owned()
+                    format!("{} traces remain", review.traces.len())
                 } else {
                     "Some traces could not be removed".to_owned()
                 };
@@ -1818,6 +1946,8 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                     };
                 }
                 set_text(GetDlgItem(h, STATUS), &status);
+                EnableWindow(GetDlgItem(h, TREE), 1);
+                populate_tree(GetDlgItem(h, TREE), &mut review);
                 ShowWindow(GetDlgItem(h, FINISH), SW_HIDE);
                 set_text(GetDlgItem(h, IDCANCEL), locale::text(locale::Text::Close));
                 EnableWindow(GetDlgItem(h, IDCANCEL), 1);
@@ -1945,6 +2075,62 @@ mod tests {
     use crate::catalog::{current_user_sid, packed_product_code, MSI_MACHINE_SID, MSI_USER_DATA};
 
     #[test]
+    fn verification_keeps_present_files_and_rejects_an_invalid_registry_check() {
+        let directory =
+            std::env::temp_dir().join(format!("SlopCleaner-verify-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        struct OwnedDirectory(PathBuf);
+        impl Drop for OwnedDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let _owned = OwnedDirectory(directory.clone());
+        let trace = Trace::Folder {
+            path: directory.clone(),
+            canonical: directory.canonicalize().unwrap(),
+            data_root: None,
+            default_checked: true,
+        };
+        let app = App::default();
+        let Update::Done {
+            remaining,
+            verification_errors,
+        } = verify_traces(&app, vec![trace.clone()])
+        else {
+            panic!("Missing verification result")
+        };
+        assert_eq!(remaining.len(), 1);
+        assert!(verification_errors.is_empty());
+        fs::remove_dir(&directory).unwrap();
+        let Update::Done {
+            remaining,
+            verification_errors,
+        } = verify_traces(&app, vec![trace])
+        else {
+            panic!("Missing verification result")
+        };
+        assert!(remaining.is_empty());
+        assert!(verification_errors.is_empty());
+        let invalid = Trace::Key {
+            user: true,
+            view: KEY_WOW64_64KEY,
+            path: "invalid\0path".into(),
+            snapshot: Arc::new(Vec::new()),
+            default_checked: true,
+        };
+        let Update::Done {
+            remaining,
+            verification_errors,
+        } = verify_traces(&app, vec![invalid])
+        else {
+            panic!("Missing verification result")
+        };
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(verification_errors.len(), 1);
+    }
+
+    #[test]
     fn cleanup_dialog_reentrant_paint_and_completion_use_native_controls() {
         unsafe {
             InitCommonControlsEx(&INITCOMMONCONTROLSEX {
@@ -2014,6 +2200,19 @@ mod tests {
                     dialog.brush as _
                 );
                 SendMessageW(window, WM_TIMER, TIMER, 0);
+                let mut draw: NMTVCUSTOMDRAW = zeroed();
+                draw.nmcd.hdr.hwndFrom = GetDlgItem(window, TREE);
+                draw.nmcd.hdr.code = NM_CUSTOMDRAW;
+                draw.nmcd.dwDrawStage = CDDS_PREPAINT;
+                assert_eq!(
+                    SendMessageW(window, WM_NOTIFY, 0, &mut draw as *mut _ as _),
+                    (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as _
+                );
+                draw.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+                draw.nmcd.hdc = dc;
+                SendMessageW(window, WM_NOTIFY, 0, &mut draw as *mut _ as _);
+                assert_eq!(draw.clrTextBk, rgb(33));
+                assert_eq!(draw.clrText, rgb(239));
             }
             ReleaseDC(status, dc);
             let (updates, receiver) = channel();
@@ -2030,11 +2229,21 @@ mod tests {
                     })
                     .unwrap();
             }
-            updates.send(Update::Done).unwrap();
+            updates
+                .send(Update::Done {
+                    remaining: Vec::new(),
+                    verification_errors: Vec::new(),
+                })
+                .unwrap();
             SendMessageW(window, WM_TIMER, TIMER, 0);
             assert!(dialog.state.borrow().complete);
             assert_eq!(dialog.state.borrow().progress, 17);
             assert!(dialog.state.borrow().errors.is_empty());
+            assert!(dialog.state.borrow().entries.is_empty());
+            assert_eq!(
+                SendMessageW(GetDlgItem(window, TREE), TVM_GETCOUNT, 0, 0),
+                0
+            );
             assert_eq!(
                 GetWindowLongW(GetDlgItem(window, FINISH), GWL_STYLE) as u32 & WS_VISIBLE,
                 0
@@ -2580,7 +2789,11 @@ mod tests {
                 },
             })
             .unwrap();
-            send.send(Update::Done).unwrap();
+            send.send(Update::Done {
+                remaining: review.borrow().traces.clone(),
+                verification_errors: Vec::new(),
+            })
+            .unwrap();
             review.borrow_mut().updates = Some(recv);
             SendMessageW(h, WM_TIMER, TIMER, 0);
             assert!(review.borrow().complete);
