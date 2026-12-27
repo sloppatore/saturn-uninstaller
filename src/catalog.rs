@@ -298,6 +298,23 @@ fn name_key(name: &str) -> String {
         .collect()
 }
 
+fn versionless_name(app: &App) -> Option<&str> {
+    let version = app.version.trim();
+    if version.is_empty() {
+        return None;
+    }
+    let stem = app.name.strip_suffix(version)?;
+    if !stem.ends_with([' ', '-']) && !stem.ends_with(" v") && !stem.ends_with(" V") {
+        return None;
+    }
+    let stem = stem.trim_end_matches([' ', '-']);
+    let stem = stem
+        .strip_suffix(" v")
+        .or_else(|| stem.strip_suffix(" V"))
+        .unwrap_or(stem);
+    (stem.chars().count() >= 3).then_some(stem)
+}
+
 fn local_real_directory(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -354,19 +371,7 @@ fn location_by_name(index: &HashMap<String, Vec<PathBuf>>, app: &App) -> Option<
     if let Some(paths) = index.get(&app_name) {
         return (paths.len() == 1).then(|| paths[0].clone());
     }
-    let suffix = app.version.trim();
-    if suffix.is_empty() {
-        return None;
-    }
-    let stem = app.name.strip_suffix(suffix)?.trim_end_matches([' ', '-']);
-    let stem = stem
-        .strip_suffix(" v")
-        .or_else(|| stem.strip_suffix(" V"))
-        .unwrap_or(stem);
-    if stem.len() < 3 {
-        return None;
-    }
-    unique(&name_key(stem))
+    unique(&name_key(versionless_name(app)?))
 }
 
 fn recover_locations_by_name(apps: &mut [App]) {
@@ -397,28 +402,66 @@ fn recover_locations_by_name(apps: &mut [App]) {
     }
 }
 
-fn is_installation_subfolder(location: &str) -> bool {
-    let path = Path::new(location);
-    if location.as_bytes().get(1) != Some(&b':')
-        || !path.is_absolute()
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase()
+}
+
+fn contains_directory(parent: &str, child: &str) -> bool {
+    parent == child
+        || child
+            .strip_prefix(parent)
+            .is_some_and(|tail| tail.starts_with(['\\', '/']))
+}
+
+fn is_installation_subfolder(app: &App, standard_roots: &[String]) -> bool {
+    let path = Path::new(&app.location);
+    if !local_real_directory(path)
+        || path
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            .is_none_or(|leaf| !name_component(leaf))
         || path
             .components()
             .any(|c| c == std::path::Component::ParentDir)
     {
         return false;
     }
-    [
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "LOCALAPPDATA",
-        "APPDATA",
-    ]
-    .iter()
-    .filter_map(std::env::var_os)
-    .any(|base| {
-        path.strip_prefix(base)
-            .is_ok_and(|rel| !rel.as_os_str().is_empty() && rel != Path::new("Programs"))
-    })
+    let candidate = path_key(path);
+    if standard_roots
+        .iter()
+        .any(|base| *base != candidate && contains_directory(base, &candidate))
+    {
+        return true;
+    }
+    if !app.declared_location {
+        return false;
+    }
+    let Ok(canonical) = path.canonicalize() else {
+        return false;
+    };
+    let candidate = path_key(&canonical);
+    if std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .and_then(|root| root.canonicalize().ok())
+        .is_some_and(|root| contains_directory(&path_key(&root), &candidate))
+    {
+        return false;
+    }
+    let installer = crate::actions::split_command(&app.command)
+        .ok()
+        .map(|(exe, _)| Path::new(exe))
+        .filter(|file| file.is_absolute() && file.is_file())
+        .and_then(Path::parent);
+    [installer, icon_folder(&app.icon)]
+        .into_iter()
+        .flatten()
+        .any(|parent| {
+            parent
+                .canonicalize()
+                .is_ok_and(|parent| contains_directory(&candidate, &path_key(&parent)))
+        })
 }
 
 pub struct DesktopSizeJob {
@@ -461,16 +504,53 @@ pub(crate) fn name_component(name: &str) -> bool {
         .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
-fn sizing_roots(app: &App, owned: bool, data_dirs: &[PathBuf]) -> Vec<PathBuf> {
+fn data_folder(parent: &Path, product_names: &[&str]) -> Option<PathBuf> {
+    for &name in product_names {
+        let direct = parent.join(name);
+        if local_real_directory(&direct) {
+            return Some(direct);
+        }
+        let key = name_key(name);
+        if key.chars().count() < 5 {
+            continue;
+        }
+        let Ok(entries) = parent.read_dir() else {
+            return None;
+        };
+        let mut matches = entries.flatten().filter_map(|entry| {
+            let file_name = entry.file_name();
+            let leaf = file_name.to_str()?;
+            let path = entry.path();
+            (name_key(leaf) == key && local_real_directory(&path)).then_some(path)
+        });
+        if let Some(first) = matches.next() {
+            return matches.next().is_none().then_some(first);
+        }
+    }
+    None
+}
+
+fn sizing_roots(
+    app: &App,
+    owned: bool,
+    data_dirs: &[PathBuf],
+    unique_name: impl Fn(&str) -> bool,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if owned && !app.location.is_empty() {
         roots.push(PathBuf::from(&app.location));
     }
-    if name_component(&app.name) {
+    let names = [Some(app.name.as_str()), versionless_name(app)]
+        .into_iter()
+        .flatten()
+        .filter(|name| name_component(name) && unique_name(name))
+        .collect::<Vec<_>>();
+    if !names.is_empty() {
         for dir in data_dirs {
-            roots.push(dir.join(&app.name));
+            roots.extend(data_folder(dir, &names));
             if name_component(&app.publisher) && !app.publisher.eq_ignore_ascii_case(&app.name) {
-                roots.push(dir.join(&app.publisher).join(&app.name));
+                let publisher = dir.join(&app.publisher);
+                roots.extend(data_folder(&publisher, &names));
             }
         }
     }
@@ -486,16 +566,11 @@ fn sizing_roots(app: &App, owned: bool, data_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut seen: Vec<(String, PathBuf)> = Vec::new();
     for root in roots {
         let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-        let lowered = canonical
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .to_lowercase();
-        if !seen.iter().any(|(prefix, _)| {
-            lowered == *prefix
-                || lowered
-                    .strip_prefix(prefix)
-                    .is_some_and(|tail| tail.starts_with(['\\', '/']))
-        }) {
+        let lowered = path_key(&canonical);
+        if !seen
+            .iter()
+            .any(|(prefix, _)| contains_directory(prefix, &lowered))
+        {
             seen.push((lowered, root));
         }
     }
@@ -515,26 +590,40 @@ pub fn desktop_size_jobs(apps: &[App]) -> Vec<DesktopSizeJob> {
     .into_iter()
     .filter_map(crate::actions::known_folder)
     .collect();
+    let standard_roots = [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(|base| path_key(Path::new(&base)))
+    .collect::<Vec<_>>();
     let mut locations = HashMap::new();
     let mut names = HashMap::new();
     for app in apps {
         *locations
-            .entry(app.location.to_lowercase())
+            .entry(path_key(Path::new(&app.location)))
             .or_insert(0usize) += 1;
-        *names.entry(app.name.to_lowercase()).or_insert(0usize) += 1;
+        let key = name_key(&app.name);
+        if let Some(alias) = versionless_name(app)
+            .map(name_key)
+            .filter(|alias| *alias != key)
+        {
+            *names.entry(alias).or_insert(0usize) += 1;
+        }
+        *names.entry(key).or_insert(0usize) += 1;
     }
     apps.iter()
         .enumerate()
         .filter(|(_, app)| app.size == 0)
         .filter_map(|(index, app)| {
-            let unique = locations.get(&app.location.to_lowercase()) == Some(&1)
-                && is_installation_subfolder(&app.location);
-            let app_data = if names.get(&app.name.to_lowercase()) == Some(&1) {
-                data_dirs.as_slice()
-            } else {
-                &[]
-            };
-            let roots = sizing_roots(app, unique, app_data);
+            let unique = locations.get(&path_key(Path::new(&app.location))) == Some(&1)
+                && is_installation_subfolder(app, &standard_roots);
+            let roots = sizing_roots(app, unique, &data_dirs, |name| {
+                names.get(&name_key(name)) == Some(&1)
+            });
             (!roots.is_empty()).then_some(DesktopSizeJob { index, roots })
         })
         .collect()
@@ -631,7 +720,7 @@ mod tests {
             location: install.to_string_lossy().into_owned(),
             ..App::default()
         };
-        let roots = sizing_roots(&app, true, std::slice::from_ref(&fixture));
+        let roots = sizing_roots(&app, true, std::slice::from_ref(&fixture), |_| true);
         let stop = AtomicBool::new(false);
         let bytes: u64 = roots
             .iter()
@@ -647,6 +736,55 @@ mod tests {
         std::fs::remove_dir(fixture).unwrap();
         assert_eq!(roots.len(), 2);
         assert_eq!(bytes, 2200);
+    }
+
+    #[test]
+    fn desktop_size_recovers_versionless_data_and_checks_external_installations() {
+        let fixture =
+            std::env::temp_dir().join(format!("SlopCleaner-size-alias-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let install = fixture.join("Installed");
+        let alias = fixture.join("ExampleProduct");
+        let duplicate = fixture.join("Example-Product");
+        std::fs::create_dir(&install).unwrap();
+        std::fs::create_dir(&alias).unwrap();
+        let uninstall = install.join("uninstall.exe");
+        std::fs::write(&uninstall, [0u8; 2050]).unwrap();
+        let data = alias.join("cache.bin");
+        std::fs::write(&data, [0u8; 1000]).unwrap();
+        let mut app = App {
+            name: "Example Product v1.2".into(),
+            version: "1.2".into(),
+            location: install.to_string_lossy().into_owned(),
+            command: format!("\"{}\"", uninstall.display()),
+            declared_location: true,
+            ..App::default()
+        };
+        assert!(is_installation_subfolder(&app, &[]));
+        let candidates = sizing_roots(&app, true, std::slice::from_ref(&fixture), |_| true);
+        assert!(candidates.contains(&install) && candidates.contains(&alias));
+        let job = DesktopSizeJob {
+            index: 0,
+            roots: candidates,
+        };
+        assert_eq!(job.measure(&AtomicBool::new(false)), Some(2048));
+        assert_eq!(
+            sizing_roots(&app, true, std::slice::from_ref(&fixture), |name| name
+                == app.name),
+            [install.clone()]
+        );
+        std::fs::create_dir(&duplicate).unwrap();
+        assert_eq!(
+            sizing_roots(&app, true, std::slice::from_ref(&fixture), |_| true),
+            [install.clone()]
+        );
+        app.command.clear();
+        assert!(!is_installation_subfolder(&app, &[]));
+        std::fs::remove_file(uninstall).unwrap();
+        std::fs::remove_file(data).unwrap();
+        for dir in [duplicate, alias, install, fixture] {
+            std::fs::remove_dir(dir).unwrap();
+        }
     }
 }
 

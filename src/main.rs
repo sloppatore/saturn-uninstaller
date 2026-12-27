@@ -842,7 +842,11 @@ impl Ui {
                 dialogs::message(
                     self.h,
                     &title,
-                    "SlopCleaner 0.1.0\nWindows application manager · Rust",
+                    concat!(
+                        "SlopCleaner ",
+                        env!("CARGO_PKG_VERSION"),
+                        "\nWindows application manager · Rust"
+                    ),
                     MB_ICONINFORMATION,
                 );
             }
@@ -1750,7 +1754,7 @@ fn main() {
         let h = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide("SlopCleaner 0.1.0").as_ptr(),
+            wide(concat!("SlopCleaner ", env!("CARGO_PKG_VERSION"))).as_ptr(),
             MAIN_WINDOW_STYLE,
             x,
             y,

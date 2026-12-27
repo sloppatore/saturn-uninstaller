@@ -1,8 +1,9 @@
 [package]
 name = "slopcleaner"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Portable Windows uninstaller for desktop and Microsoft Store apps, written in Rust."
+license = "MIT"
 
 [build-dependencies]
 embed-resource = "3.0"

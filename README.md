@@ -10,6 +10,8 @@ A native Windows uninstaller written in Rust. Search desktop and Microsoft Store
 
 Download [SlopCleaner.exe](https://github.com/sloppatore/slopcleaner/raw/refs/heads/main/build/SlopCleaner.exe) for 64-bit Windows 10 and 11 and run it directly.
 
+[GitHub Releases](https://github.com/sloppatore/slopcleaner/releases) provides versioned downloads and source archives.
+
 ## Using the app
 
 Click the magnifier, press **Ctrl+F**, or type to search. **Esc** clears and closes search, **F5** refreshes, and **Ctrl+S** exports the visible results to HTML. Click a heading to sort or drag its boundary to resize the column. The main window has a fixed size. Use **View** or **Ctrl+Tab** to switch app lists.
@@ -50,4 +52,8 @@ The file system review includes matching shortcuts in Desktop, Start Menu, and Q
 
 ## Limits
 
-Sizes combine registry estimates and logical file sizes from eligible installations and matching application data folders. Store sizes include the package family's local data. If a desktop location is missing, SlopCleaner can infer it from an uninstaller, executable icon or unambiguous directory name. Dates may use registry modification times. Totals can differ from other tools. Translations cover menus, list headers and cleanup dialogs. Some runtime errors remain in English. Cleanup skips services and scheduled tasks. This build has no automatic updater or commercial edition.
+Sizes combine registry estimates and logical file sizes from eligible installations and matching application data folders. Folder matching can use an unambiguous product name without its version suffix. A desktop installation outside the usual folders can be measured when its registered location agrees with its uninstaller or executable icon. Store sizes include the package family's local data. If a desktop location is missing, SlopCleaner can infer it from an uninstaller, executable icon or unambiguous directory name. Dates may use registry modification times. Totals can differ from other tools. Translations cover menus, list headers and cleanup dialogs. Some runtime errors remain in English. Cleanup skips services and scheduled tasks. This build has no automatic updater or commercial edition.
+
+## License and security
+
+[MIT license](LICENSE) · [Security policy](SECURITY.md)
