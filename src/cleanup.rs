@@ -1090,12 +1090,65 @@ fn registry_label(user: bool, view: u32, path: &str) -> String {
 
 fn remove_value(key: &RegKey, name: &str, expected: &RegValue) -> Result<(), String> {
     match key.get_raw_value(name) {
-        Ok(actual) if actual == *expected => {
-            key.delete_value(name).map_err(|error| error.to_string())
-        }
+        Ok(actual) if actual == *expected => absent_is_success(key.delete_value(name)),
         Ok(_) => Err("The registry value changed during review.".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+fn absent_is_success(result: io::Result<()>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn remove_reviewed_keys(
+    root: &RegKey,
+    path: &str,
+    view: u32,
+    snapshot: &KeySnapshot,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let mut keys = snapshot
+        .iter()
+        .map(|(relative, _)| {
+            if relative.is_empty() {
+                path.to_owned()
+            } else {
+                format!(r"{path}\{relative}")
+            }
+        })
+        .collect::<Vec<_>>();
+    keys.sort_by_key(|key| std::cmp::Reverse(key.matches('\\').count()));
+    let mut failed = HashSet::new();
+    let mut errors = Vec::new();
+    for key in keys {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some((parent, name)) = key.rsplit_once('\\') else {
+            return Err("Invalid registry path.".into());
+        };
+        if failed.contains(&key) {
+            failed.insert(parent.to_owned());
+            continue;
+        }
+        // A nonrecursive delete refuses descendants added after review.
+        let result = root
+            .open_subkey_with_flags(parent, KEY_READ | KEY_WRITE | view)
+            .and_then(|parent| parent.delete_subkey(name));
+        if let Err(error) = absent_is_success(result) {
+            failed.insert(parent.to_owned());
+            errors.push(format!("{key}\n{error}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
     }
 }
 
@@ -1175,6 +1228,10 @@ impl Trace {
             ..
         } = self
         {
+            if matches!(path.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+            {
+                return Removal::default();
+            }
             let inside = match data_root {
                 Some(root) => {
                     data_folder_within(root, path, canonical)
@@ -1196,7 +1253,7 @@ impl Trace {
         }
         let result = match self {
             Self::Shortcut(link) => link.remove().map_err(|error| error.to_string()),
-            _ => self.remove_registry(app, forced_msi_context),
+            _ => self.remove_registry(app, forced_msi_context, stop),
         };
         match result {
             Ok(()) => Removal::default(),
@@ -1204,7 +1261,12 @@ impl Trace {
         }
     }
 
-    fn remove_registry(&self, app: &App, forced_msi_context: Option<&str>) -> Result<(), String> {
+    fn remove_registry(
+        &self,
+        app: &App,
+        forced_msi_context: Option<&str>,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
         match self {
             Self::Folder { .. } | Self::Shortcut(_) => {
                 unreachable!("File system handled before registry removal")
@@ -1218,9 +1280,13 @@ impl Trace {
                 expected,
             } => {
                 recheck_msi_context(app, *user, path, forced_msi_context)?;
-                let key = hive(*user)
+                let key = match hive(*user)
                     .open_subkey_with_flags(path, KEY_QUERY_VALUE | KEY_SET_VALUE | view)
-                    .map_err(|error| error.to_string())?;
+                {
+                    Ok(key) => key,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error.to_string()),
+                };
                 remove_value(&key, name, expected)
             }
             Self::Key {
@@ -1232,6 +1298,11 @@ impl Trace {
             } => {
                 recheck_msi_context(app, *user, path, forced_msi_context)?;
                 let root = hive(*user);
+                let key = match checked_key(&root, path, *view) {
+                    Ok(key) => key,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error.to_string()),
+                };
                 if !default_checked {
                     let software =
                         checked_key(&root, "Software", *view).map_err(|error| error.to_string())?;
@@ -1246,15 +1317,11 @@ impl Trace {
                         return Err("The registry match changed during review.".into());
                     }
                 }
-                let key = checked_key(&root, path, *view).map_err(|e| e.to_string())?;
                 let current = key_snapshot(&key, *view).map_err(|e| e.to_string())?;
                 if current != **expected {
                     return Err("The registry key changed during review.".into());
                 }
-                let (parent, name) = path.rsplit_once('\\').ok_or("Invalid registry path.")?;
-                root.open_subkey_with_flags(parent, KEY_READ | KEY_WRITE | view)
-                    .and_then(|key| key.delete_subkey_all(name))
-                    .map_err(|e| e.to_string())
+                remove_reviewed_keys(&root, path, *view, expected, stop)
             }
         }
     }
@@ -1325,6 +1392,15 @@ fn remove_files(
                 work.push((path.clone(), true));
                 work.extend(children);
                 return Ok(false);
+            }
+            if !metadata.is_dir() && metadata.file_attributes() & 1 != 0 {
+                use windows_sys::Win32::Storage::FileSystem::{
+                    SetFileAttributesW, FILE_ATTRIBUTE_NORMAL,
+                };
+                let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+                if unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             let removed = if metadata.is_dir() {
                 fs::remove_dir(&path)
@@ -2152,6 +2228,150 @@ pub fn show(
 mod tests {
     use super::*;
     use crate::catalog::{current_user_sid, packed_product_code, MSI_MACHINE_SID, MSI_USER_DATA};
+
+    #[test]
+    #[ignore = "requires a writable Windows user registry for a volatile fixture"]
+    fn already_removed_registry_targets_do_not_turn_into_cleanup_errors() {
+        let software = hive(true)
+            .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE)
+            .unwrap();
+        let name = format!("SaturnRemovalMissingProbe{}", std::process::id());
+        let (key, disposition) = software
+            .create_subkey_with_options_flags(&name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        assert!(matches!(disposition, REG_CREATED_NEW_KEY));
+        let _owned = TestKey(&software, name.clone());
+        key.set_value("Reference", &"fixture only").unwrap();
+        let path = format!(r"Software\{name}");
+        let value = Trace::Value {
+            user: true,
+            view: KEY_WOW64_64KEY,
+            path: path.clone(),
+            name: "Reference".into(),
+            expected: Arc::new(key.get_raw_value("Reference").unwrap()),
+        };
+        let tree = Trace::Key {
+            user: true,
+            view: KEY_WOW64_64KEY,
+            path,
+            snapshot: Arc::new(key_snapshot(&key, KEY_WOW64_64KEY).unwrap()),
+            default_checked: true,
+        };
+        drop(key);
+        software.delete_subkey(&name).unwrap();
+        let app = App::default();
+        let stop = AtomicBool::new(false);
+        assert!(
+            value.remove(&app, None, &stop).errors.is_empty(),
+            "An already absent parent must be successful, as in Geek 0x442c33"
+        );
+        assert!(
+            tree.remove(&app, None, &stop).errors.is_empty(),
+            "An already absent key must be successful"
+        );
+        assert!(
+            matches!(verify_traces(&app, vec![value, tree]), Update::Done { remaining, verification_errors }
+            if remaining.is_empty() && verification_errors.is_empty())
+        );
+    }
+
+    #[test]
+    fn already_removed_directory_does_not_turn_into_a_cleanup_error() {
+        let path =
+            std::env::temp_dir().join(format!("SaturnMissingDirectoryProbe{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let trace = Trace::Folder {
+            canonical: path.canonicalize().unwrap(),
+            path: path.clone(),
+            data_root: None,
+            default_checked: true,
+        };
+        fs::remove_dir(&path).unwrap();
+        let result = trace.remove(&App::default(), None, &AtomicBool::new(false));
+        assert!(
+            result.errors.is_empty(),
+            "A reviewed directory that is already absent is not a removal failure"
+        );
+        assert_eq!(result.scheduled, 0);
+    }
+
+    #[test]
+    fn readonly_fixture_is_removed_without_queuing_a_restart() {
+        let directory =
+            std::env::temp_dir().join(format!("SaturnReadOnlyProbe{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let file = directory.join("readonly.txt");
+        fs::write(&file, "owned fixture").unwrap();
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+        let result = remove_files(&directory, &AtomicBool::new(false), |_| {
+            panic!("A read-only fixture should be removed immediately")
+        });
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.scheduled, 0);
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    #[ignore = "requires a writable Windows user registry for a volatile fixture"]
+    fn reviewed_registry_tree_obeys_stop_and_preserves_unreviewed_children() {
+        let software = hive(true)
+            .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE)
+            .unwrap();
+        let name = format!("SaturnKeyOrderProbe{}", std::process::id());
+        let (key, disposition) = software
+            .create_subkey_with_options_flags(&name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        assert!(matches!(disposition, REG_CREATED_NEW_KEY));
+        let _owned = TestKey(&software, name.clone());
+        key.create_subkey_with_options_flags(r"Parent\Child", REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        key.create_subkey_with_options_flags("Sibling", REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        let snapshot = key_snapshot(&key, KEY_WOW64_64KEY).unwrap();
+        let path = format!(r"Software\{name}");
+        let root = hive(true);
+        remove_reviewed_keys(
+            &root,
+            &path,
+            KEY_WOW64_64KEY,
+            &snapshot,
+            &AtomicBool::new(true),
+        )
+        .unwrap();
+        assert!(key.open_subkey(r"Parent\Child").is_ok());
+        key.create_subkey_with_options_flags(
+            r"Parent\NewChild",
+            REG_OPTION_VOLATILE,
+            KEY_ALL_ACCESS,
+        )
+        .unwrap();
+        assert!(remove_reviewed_keys(
+            &root,
+            &path,
+            KEY_WOW64_64KEY,
+            &snapshot,
+            &AtomicBool::new(false)
+        )
+        .is_err());
+        assert!(key.open_subkey(r"Parent\NewChild").is_ok());
+        assert!(
+            key.open_subkey("Sibling").is_err(),
+            "A failure must not stop sibling cleanup"
+        );
+        let refreshed = key_snapshot(&key, KEY_WOW64_64KEY).unwrap();
+        drop(key);
+        remove_reviewed_keys(
+            &root,
+            &path,
+            KEY_WOW64_64KEY,
+            &refreshed,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(software.open_subkey(&name).is_err());
+    }
 
     #[test]
     fn verification_keeps_present_files_and_rejects_an_invalid_registry_check() {
@@ -3137,13 +3357,17 @@ mod tests {
         branch
             .create_subkey_with_options_flags("NewData", REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
             .unwrap();
-        assert!(reviewed.remove_registry(&App::default(), None).is_err());
+        assert!(reviewed
+            .remove_registry(&App::default(), None, &AtomicBool::new(false))
+            .is_err());
         assert!(branch.open_subkey("NewData").is_ok());
         drop(branch);
         drop(key);
         traces.clear();
         add_key(&mut traces, true, KEY_WOW64_64KEY, path);
-        traces[0].remove_registry(&App::default(), None).unwrap();
+        traces[0]
+            .remove_registry(&App::default(), None, &AtomicBool::new(false))
+            .unwrap();
         assert!(root.open_subkey(&name).is_err());
     }
 

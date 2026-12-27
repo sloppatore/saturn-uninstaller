@@ -1,6 +1,6 @@
 [package]
 name = "saturn-uninstaller"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Portable Windows uninstaller for desktop and Microsoft Store apps, written in Rust."
 license = "MIT"
