@@ -92,7 +92,12 @@ fn hive(user: bool) -> RegKey {
 }
 
 fn local_directory(path: &Path) -> Option<PathBuf> {
-    if path.to_str()?.as_bytes().get(1) != Some(&b':') || !path.is_absolute() {
+    if path.to_str()?.as_bytes().get(1) != Some(&b':')
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
         return None;
     }
     let metadata = path.symlink_metadata().ok()?;
@@ -182,10 +187,36 @@ fn same_desktop_entry(app: &App, other: &App) -> bool {
         && app.key.eq_ignore_ascii_case(&other.key)
 }
 
+fn verified_installation_identity(app: &App, path: &Path, canonical: &Path) -> bool {
+    if !app.declared_location {
+        let Some(leaf) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let leaf = catalog::name_key(leaf);
+        if leaf.chars().count() < 4
+            || ![
+                Some(app.name.as_str()),
+                catalog::versionless_name(app),
+                Some(app.key.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|name| catalog::name_key(name) == leaf)
+        {
+            return false;
+        }
+    }
+    catalog::executable_parents(app)
+        .into_iter()
+        .flatten()
+        .filter_map(local_directory)
+        .any(|parent| contains_path(canonical, &parent))
+}
+
 fn owned_location(app: &App, apps: &[App]) -> Option<PathBuf> {
     let path = PathBuf::from(&app.location);
     let canonical = local_directory(&path)?;
-    if !app.declared_location || !is_app_directory(&path) {
+    if !is_app_directory(&path) || !verified_installation_identity(app, &path, &canonical) {
         return None;
     }
     let shared = apps.iter().any(|other| {
@@ -194,13 +225,7 @@ fn owned_location(app: &App, apps: &[App]) -> Option<PathBuf> {
                 contains_path(&canonical, &other) || contains_path(&other, &canonical)
             })
     });
-    let matching_executable = actions::split_command(&app.command)
-        .ok()
-        .and_then(|(exe, _)| Path::new(exe).parent())
-        .and_then(local_directory)
-        .or_else(|| catalog::icon_folder(&app.icon).and_then(local_directory));
-    (!shared && matching_executable.is_some_and(|parent| contains_path(&canonical, &parent)))
-        .then_some(path)
+    (!shared).then_some(path)
 }
 
 pub struct InstallScope {
@@ -258,9 +283,16 @@ impl InstallScope {
         if text.is_empty() || text.contains([';', '\0', '\r', '\n']) {
             return false;
         }
-        let target = actions::split_command(text)
-            .ok()
-            .map_or(text, |(path, _)| path);
+        let target = match actions::split_command(text) {
+            Ok((launcher, arguments)) if system_dll_launcher(launcher) => {
+                let Some(module) = dll_module_argument(arguments) else {
+                    return false;
+                };
+                module
+            }
+            Ok((path, _)) => path,
+            Err(_) => text,
+        };
         let target = target
             .rsplit_once(',')
             .filter(|(_, index)| index.trim().parse::<i32>().is_ok())
@@ -271,6 +303,44 @@ impl InstallScope {
         // Avoid resolving unrelated paths found in the registry.
         contains_path(&self.path, target) && self.contains_registry_path(target)
     }
+}
+
+fn system_dll_launcher(path: &str) -> bool {
+    if path.eq_ignore_ascii_case("rundll32") || path.eq_ignore_ascii_case("rundll32.exe") {
+        return true;
+    }
+    if path
+        .rsplit(['\\', '/'])
+        .next()
+        .is_none_or(|name| !name.eq_ignore_ascii_case("rundll32.exe"))
+    {
+        return false;
+    }
+    let path = catalog::expand_environment(path).unwrap_or_else(|| path.to_owned());
+    let Some(windows) = std::env::var_os("SystemRoot").map(PathBuf::from) else {
+        return false;
+    };
+    ["System32", "SysWOW64"].iter().any(|folder| {
+        windows
+            .join(folder)
+            .join("rundll32.exe")
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&path)
+    })
+}
+
+fn dll_module_argument(arguments: &str) -> Option<&str> {
+    let (module, entry) = if let Some(quoted) = arguments.strip_prefix('"') {
+        let (module, entry) = quoted.split_once('"')?;
+        (module, entry.trim_start().strip_prefix(',')?)
+    } else {
+        arguments.split_once(',')?
+    };
+    let export = entry.split_ascii_whitespace().next()?;
+    if export.contains([',', '"']) {
+        return None;
+    }
+    Some(module.trim())
 }
 
 fn allowed_component(component: &str) -> bool {
@@ -1692,8 +1762,21 @@ mod tests {
             .unwrap();
         add(r"Publisher\ExampleProductSetup Helper");
         let tools = add(r"Publisher\Tools");
+        let dll = scope.path.join("extensions,main.dll");
         tools
             .set_value("Launcher", &format!("\"{}\" --launch", target.display()))
+            .unwrap();
+        tools
+            .set_value(
+                "DllLauncher",
+                &format!("rundll32 \"{}\",Open", dll.display()),
+            )
+            .unwrap();
+        tools
+            .set_value(
+                "UnrelatedDllLauncher",
+                &format!(r#"C:\Other\rundll32.exe "{}",Open"#, dll.display()),
+            )
             .unwrap();
         tools
             .set_value(
@@ -1730,10 +1813,11 @@ mod tests {
         };
         scan.collect(&key, &mut traces);
         fs::remove_dir(&parent).unwrap();
-        assert_eq!(traces.len(), 3, "{traces:?}");
+        assert_eq!(traces.len(), 4, "{traces:?}");
         assert!(traces.iter().any(|trace|matches!(trace,Trace::Key{path,..} if path==r"Software\Publisher\Example Product")));
         assert!(traces.iter().any(|trace|matches!(trace,Trace::Key{path,..} if path==r"Software\Publisher\ExampleProductSetup")));
         assert!(traces.iter().any(|trace|matches!(trace,Trace::Value{path,name,..} if path==r"Software\Publisher\Tools" && name=="Launcher")));
+        assert!(traces.iter().any(|trace|matches!(trace,Trace::Value{path,name,..} if path==r"Software\Publisher\Tools" && name=="DllLauncher")));
         let other = App {
             name: "ExampleProductSetup".into(),
             key: "OtherProduct".into(),
@@ -1767,6 +1851,37 @@ mod tests {
         assert!(stale);
         assert!(!sibling);
         assert!(!parent_escape);
+    }
+
+    #[test]
+    fn inferred_installation_requires_a_product_name_and_an_existing_executable() {
+        let fixture =
+            std::env::temp_dir().join(format!("SlopCleaner-inferred-{}", std::process::id()));
+        fs::create_dir(&fixture).unwrap();
+        let install = fixture.join("Example-Tool");
+        fs::create_dir(&install).unwrap();
+        let uninstall = fixture.join("uninstall.exe");
+        let executable = install.join("launch.exe");
+        fs::write(&uninstall, []).unwrap();
+        fs::write(&executable, []).unwrap();
+        let canonical = install.canonicalize().unwrap();
+        let mut app = App {
+            name: "Example Tool v 2.4".into(),
+            version: "2.4".into(),
+            command: format!("\"{}\"", uninstall.display()),
+            icon: format!("\"{}\",0", executable.display()),
+            ..App::default()
+        };
+        assert!(verified_installation_identity(&app, &install, &canonical));
+        app.name = "Unrelated Product".into();
+        assert!(!verified_installation_identity(&app, &install, &canonical));
+        app.declared_location = true;
+        assert!(verified_installation_identity(&app, &install, &canonical));
+        fs::remove_file(executable).unwrap();
+        assert!(!verified_installation_identity(&app, &install, &canonical));
+        fs::remove_file(uninstall).unwrap();
+        fs::remove_dir(install).unwrap();
+        fs::remove_dir(fixture).unwrap();
     }
 
     #[test]

@@ -200,6 +200,15 @@ pub fn icon_folder(icon: &str) -> Option<&Path> {
     }
     path.parent()
 }
+pub(crate) fn executable_parents(app: &App) -> [Option<&Path>; 2] {
+    let installer = crate::actions::split_command(&app.command)
+        .ok()
+        .map(|(exe, _)| Path::new(exe))
+        .filter(|file| file.is_absolute() && file.is_file())
+        .and_then(Path::parent);
+    [installer, icon_folder(&app.icon)]
+}
+
 pub fn desktop() -> Vec<App> {
     let mut apps = Vec::new();
     for (user, wow) in [(false, false), (false, true), (true, false)] {
@@ -291,14 +300,14 @@ pub fn desktop() -> Vec<App> {
     apps
 }
 
-fn name_key(name: &str) -> String {
+pub(crate) fn name_key(name: &str) -> String {
     name.chars()
         .filter(|ch| ch.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
 }
 
-fn versionless_name(app: &App) -> Option<&str> {
+pub(crate) fn versionless_name(app: &App) -> Option<&str> {
     let version = app.version.trim();
     if version.is_empty() {
         return None;
@@ -449,19 +458,11 @@ fn is_installation_subfolder(app: &App, standard_roots: &[String]) -> bool {
     {
         return false;
     }
-    let installer = crate::actions::split_command(&app.command)
-        .ok()
-        .map(|(exe, _)| Path::new(exe))
-        .filter(|file| file.is_absolute() && file.is_file())
-        .and_then(Path::parent);
-    [installer, icon_folder(&app.icon)]
-        .into_iter()
-        .flatten()
-        .any(|parent| {
-            parent
-                .canonicalize()
-                .is_ok_and(|parent| contains_directory(&candidate, &path_key(&parent)))
-        })
+    executable_parents(app).into_iter().flatten().any(|parent| {
+        parent
+            .canonicalize()
+            .is_ok_and(|parent| contains_directory(&candidate, &path_key(&parent)))
+    })
 }
 
 pub struct DesktopSizeJob {
