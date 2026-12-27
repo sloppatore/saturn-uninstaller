@@ -154,7 +154,7 @@ pub fn browse(app: &App, id: usize) -> Result<(), String> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum UninstallOutcome {
     Completed,
-    StoreRemoved { family_absent: bool },
+    StoreRemoved { family_absent: Result<bool, String> },
     Cancelled,
     RestartRequired,
     RestartInitiated,
@@ -173,9 +173,10 @@ pub fn uninstall(app: &App, modify: bool) -> Result<UninstallOutcome, String> {
     if !app.package.is_empty() {
         let identity = store::Identity::from_app(app)
             .ok_or("Incomplete Store package identity. Refresh first.")?;
-        return identity
-            .uninstall()
-            .map(|family_absent| UninstallOutcome::StoreRemoved { family_absent });
+        identity.uninstall()?;
+        return Ok(UninstallOutcome::StoreRemoved {
+            family_absent: identity.can_clean(),
+        });
     }
     if !app.registration_matches(modify) {
         return Err("The registration changed. Refresh first.".into());

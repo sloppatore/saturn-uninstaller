@@ -366,12 +366,13 @@ fn store_scan() {
         icons
     );
     assert!(apps.iter().all(|a| !a.package.is_empty()));
-    assert!(apps
-        .iter()
-        .all(|app| store::Identity::from_app(app).is_some()));
-    if let Some(app) = apps.first() {
+    for app in &apps {
         // A registered family must never reach the destructive cleanup path.
-        assert!(!store::Identity::from_app(app).unwrap().can_clean().unwrap());
+        assert!(
+            !store::Identity::from_app(app).unwrap().can_clean().unwrap(),
+            "Windows still registers {}",
+            app.family
+        );
     }
     let stop = AtomicBool::new(false);
     let total: u64 = apps

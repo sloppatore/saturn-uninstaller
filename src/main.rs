@@ -581,8 +581,17 @@ impl Ui {
                         self.cleanup(&app, result.scope)
                     }
                     Ok(StoreRemoved {
-                        family_absent: true,
+                        family_absent: Ok(true),
                     }) => self.cleanup(&app, None),
+                    Ok(StoreRemoved {
+                        family_absent: Err(error),
+                    }) => {
+                        message(
+                            self.h,
+                            &format!("The package was removed. Windows could not verify whether its family is still registered.\n\n{error}"),
+                            MB_ICONWARNING,
+                        );
+                    }
                     Ok(RestartRequired) => {
                         message(
                             self.h,
@@ -595,7 +604,7 @@ impl Ui {
                         | Cancelled
                         | RestartInitiated
                         | StoreRemoved {
-                            family_absent: false,
+                            family_absent: Ok(false),
                         },
                     ) => (),
                 }

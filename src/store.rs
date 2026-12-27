@@ -1,5 +1,28 @@
 use crate::{catalog, App};
-use std::process::Output;
+use std::{io, process::Output, ptr::null_mut};
+use windows_sys::Win32::{
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+    Storage::Packaging::Appx::{
+        FindPackagesByPackageFamily, PACKAGE_FILTER_BUNDLE, PACKAGE_FILTER_DIRECT,
+        PACKAGE_FILTER_HEAD, PACKAGE_FILTER_OPTIONAL, PACKAGE_FILTER_RESOURCE,
+    },
+};
+
+const REMOVE_PACKAGE: &str = r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+function Selected-Package {
+    Get-AppxPackage -Name $env:SLOP_APPX_NAME -PackageTypeFilter Main |
+        Where-Object {
+            $_.PackageFullName -eq $env:SLOP_APPX_FULL -and $_.PackageFamilyName -eq $env:SLOP_APPX_FAMILY
+        } | Select-Object -First 1
+}
+$target = Selected-Package
+if (!$target) { throw 'The package changed. Refresh first.' }
+if ($target.NonRemovable -or $target.IsFramework) { throw 'Windows reports that this package cannot be removed.' }
+Remove-AppxPackage -Package $target.PackageFullName
+if (Selected-Package) { throw 'Windows still reports the package as installed.' }
+"#;
 
 #[derive(Clone, Copy)]
 pub struct Identity<'a> {
@@ -109,38 +132,36 @@ impl<'a> Identity<'a> {
         }
     }
 
-    pub fn uninstall(&self) -> Result<bool, String> {
-        let output=self.query(r#"
-$ErrorActionPreference='Stop'
-[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$listed = @(Get-AppxPackage -Name $env:SLOP_APPX_NAME -PackageTypeFilter Main)
-$target = $listed | Where-Object {
-    $_.PackageFullName -eq $env:SLOP_APPX_FULL -and $_.PackageFamilyName -eq $env:SLOP_APPX_FAMILY
-} | Select-Object -First 1
-if (!$target) { throw 'The package changed. Refresh first.' }
-if ($target.NonRemovable -or $target.IsFramework) { throw 'Windows reports that this package cannot be removed.' }
-Remove-AppxPackage -Package $target.PackageFullName
-$remaining = @(Get-AppxPackage -Name $env:SLOP_APPX_NAME -PackageTypeFilter Main |
-    Where-Object { $_.PackageFamilyName -eq $env:SLOP_APPX_FAMILY })
-if ($remaining | Where-Object { $_.PackageFullName -eq $env:SLOP_APPX_FULL }) {
-    throw 'Windows still reports the package as installed.'
-}
-if ($remaining.Count -eq 0) { 'absent' } else { 'registered' }
-"#)?;
-        family_is_absent(&output.stdout)
+    pub fn uninstall(&self) -> Result<(), String> {
+        self.query(REMOVE_PACKAGE).map(|_| ())
     }
 
     pub fn can_clean(&self) -> Result<bool, String> {
-        let output = self.query(
-            r#"
-$ErrorActionPreference='Stop'
-[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$remaining=@(Get-AppxPackage -Name $env:SLOP_APPX_NAME -PackageTypeFilter Main |
-    Where-Object { $_.PackageFamilyName -eq $env:SLOP_APPX_FAMILY })
-if ($remaining.Count -eq 0) { 'absent' } else { 'registered' }
-"#,
-        )?;
-        family_is_absent(&output.stdout)
+        let family = crate::wide(self.family);
+        let mut count = 0;
+        let mut chars = 0;
+        let filters = PACKAGE_FILTER_HEAD
+            | PACKAGE_FILTER_DIRECT
+            | PACKAGE_FILTER_BUNDLE
+            | PACKAGE_FILTER_OPTIONAL
+            | PACKAGE_FILTER_RESOURCE;
+        // Ask Windows for the count only. Cleanup does not need the package names.
+        let status = unsafe {
+            FindPackagesByPackageFamily(
+                family.as_ptr(),
+                filters,
+                &mut count,
+                null_mut(),
+                &mut chars,
+                null_mut(),
+                null_mut(),
+            )
+        };
+        match status {
+            ERROR_SUCCESS => Ok(count == 0),
+            ERROR_INSUFFICIENT_BUFFER if count > 0 => Ok(false),
+            error => Err(io::Error::from_raw_os_error(error as i32).to_string()),
+        }
     }
 
     pub fn all_users_absent(&self) -> Result<bool, String> {
@@ -148,7 +169,7 @@ if ($remaining.Count -eq 0) { 'absent' } else { 'registered' }
             r#"
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$remaining=@(Get-AppxPackage -AllUsers -Name $env:SLOP_APPX_NAME -PackageTypeFilter Main |
+$remaining=@(Get-AppxPackage -AllUsers -Name $env:SLOP_APPX_NAME -PackageTypeFilter Main,Framework,Bundle,Resource,Optional |
     Where-Object { $_.PackageFamilyName -eq $env:SLOP_APPX_FAMILY })
 if ($remaining.Count -eq 0) { 'absent' } else { 'registered' }
 "#,
@@ -194,5 +215,64 @@ mod tests {
         assert_eq!(family_is_absent(b"absent\r\n"), Ok(true));
         assert_eq!(family_is_absent(b"registered\n"), Ok(false));
         assert!(family_is_absent(b"").is_err());
+    }
+
+    #[test]
+    fn windows_reports_absence_for_a_missing_store_family() {
+        let identity = Identity::new(
+            "SlopCleaner.FixtureNeverInstalled_1.0.0.0_x64__abcdefghijkl1",
+            "SlopCleaner.FixtureNeverInstalled_abcdefghijkl1",
+        )
+        .unwrap();
+        assert!(identity.can_clean().unwrap());
+    }
+
+    #[test]
+    fn store_removal_checks_package_identity_and_confirmation() {
+        let fixture = r#"
+function Get-AppxPackage {
+    param([string] $Name, [string] $PackageTypeFilter)
+    if ($Name -ne $env:SLOP_APPX_NAME -or $PackageTypeFilter -ne 'Main') {
+        throw 'Unexpected inventory request.'
+    }
+    if ($script:removed -and $fixture -ne 'StillInstalled') { return }
+    $full = $env:SLOP_APPX_FULL
+    if ($fixture -eq 'Replaced') { $full = $full.Replace('1.0.0.0', '2.0.0.0') }
+    [pscustomobject]@{
+        PackageFullName = $full
+        PackageFamilyName = $env:SLOP_APPX_FAMILY
+        NonRemovable = $fixture -eq 'Protected'
+        IsFramework = $false
+    }
+}
+function Remove-AppxPackage {
+    param([string] $Package)
+    if ($Package -ne $env:SLOP_APPX_FULL -or $fixture -in 'Replaced', 'Protected') {
+        throw 'Unexpected package removal.'
+    }
+    $script:removed = $true
+}
+"#;
+        let identity = Identity::new(
+            "SlopCleaner.FixtureNeverInstalled_1.0.0.0_x64__abcdefghijkl1",
+            "SlopCleaner.FixtureNeverInstalled_abcdefghijkl1",
+        )
+        .unwrap();
+        for (case, expected_error) in [
+            ("Removed", None),
+            ("Replaced", Some("The package changed.")),
+            ("Protected", Some("this package cannot be removed.")),
+            ("StillInstalled", Some("package as installed.")),
+        ] {
+            let script = format!(
+                "$fixture='{case}'; $script:removed=$false\n{fixture}\n{REMOVE_PACKAGE}\n\
+                 if (!$script:removed) {{ throw 'Remove-AppxPackage was not called.' }}"
+            );
+            let result = identity.query(&script);
+            match expected_error {
+                Some(message) => assert!(result.unwrap_err().contains(message)),
+                None => assert!(result.is_ok(), "{result:?}"),
+            }
+        }
     }
 }

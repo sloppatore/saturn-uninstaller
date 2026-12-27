@@ -44,7 +44,7 @@ After a desktop uninstaller succeeds and its registration disappears, SlopCleane
 
 For MSI applications with a product code, the review also lists that product's Windows Installer registration and the individual values that link shared components to it. Other products' values are kept.
 
-After a Store app is removed, SlopCleaner can review its remaining user data and package-specific registry entries, including resource cache keys containing encoded package paths. It checks that the package family is still absent before deleting anything. Machine registry entries are eligible only when Windows confirms the family is absent for all users. The Store list uses the package repository's installation date when available.
+After a Store app is removed, SlopCleaner can review its remaining user data and package-specific registry entries, including resource cache keys containing encoded package paths. It checks that the package family is still absent before deleting anything, including bundle, resource, and optional package registrations. Machine registry entries are eligible only when Windows confirms the family is absent for all users. The Store list uses the package repository's installation date when available.
 
 The file system review includes matching shortcuts in Desktop, Start Menu, and Quick Launch folders. SlopCleaner checks the shortcut target again before removing the shortcut.
 
