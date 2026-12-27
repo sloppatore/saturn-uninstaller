@@ -218,8 +218,8 @@ struct Ui {
     rows: Vec<usize>,
     selected: Vec<usize>,
     icon_keys: Vec<Option<String>>,
-    icon_cache: HashMap<String, Option<Icon>>,
-    icon_results: [Option<Receiver<(String, Option<Icon>)>>; 2],
+    icon_cache: HashMap<String, Icon>,
+    icon_results: [Option<Receiver<(String, Icon)>>; 2],
     search_names: Vec<String>,
     buffer: PaintBuffer,
     hover: Option<Hover>,
@@ -264,7 +264,10 @@ impl Drop for SizeScan {
 }
 fn icon_key(app: &App) -> Option<String> {
     if !app.package.is_empty() {
-        return Some(format!("package:{}:{}", app.package, app.aumid));
+        return Some(format!(
+            "package:{}:{}:{}:{}",
+            app.package, app.aumid, app.location, app.logo
+        ));
     }
     (!app.icon.is_empty()).then(|| app.icon.clone())
 }
@@ -409,8 +412,10 @@ impl Ui {
         std::thread::spawn(move || {
             let loader = IconLoader::new();
             for (key, app) in todo {
-                if send.send((key, loader.load(&app))).is_err() {
-                    break;
+                if let Some(icon) = loader.load(&app) {
+                    if send.send((key, icon)).is_err() {
+                        break;
+                    }
                 }
             }
         });
@@ -508,7 +513,7 @@ impl Ui {
         let mut images_changed = false;
         for rx in self.icon_results.iter().flatten() {
             for (key, icon) in rx.try_iter() {
-                images_changed |= icon.is_some();
+                images_changed = true;
                 self.icon_cache.insert(key, icon);
             }
         }
@@ -1287,7 +1292,6 @@ impl Ui {
                 let icon = self.icon_keys[i]
                     .as_ref()
                     .and_then(|key| self.icon_cache.get(key))
-                    .and_then(Option::as_ref)
                     .map_or_else(|| LoadIconW(null_mut(), IDI_APPLICATION), Icon::handle);
                 if opacity > 0.1 {
                     DrawIconEx(dc, 20, position + 4, icon, 16, 16, 0, null_mut(), DI_NORMAL);

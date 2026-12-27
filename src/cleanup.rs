@@ -15,6 +15,7 @@ mod store_cleanup;
 
 type KeySnapshot = Vec<(String, u64)>;
 const MSI_USER_DATA: &str = r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData";
+const MSI_USER_REGISTRATION: &str = r"Software\Microsoft\Installer";
 const MSI_MACHINE_SID: &str = "S-1-5-18";
 
 #[derive(Clone, Debug)]
@@ -415,6 +416,7 @@ fn skip_software_branch(relative: &str) -> bool {
         r"Microsoft\Windows\CurrentVersion\SideBySide",
         r"Microsoft\Fusion",
         r"Microsoft\Windows\CurrentVersion\Installer",
+        r"Microsoft\Installer",
         r"Microsoft\Windows\CurrentVersion\App Paths",
         r"Microsoft\.NETFramework",
         r"Microsoft\Windows\CurrentVersion\Component Based Servicing",
@@ -1025,19 +1027,52 @@ fn add_msi_traces(
             forced_context == Some(sid) || stale_msi_context(&app.key, &product, sid)
         });
     }
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(user) = current_user_sid() {
+        if forced_context == Some(user.as_str()) || stale_msi_context(&app.key, &product, &user) {
+            // Products represents the live registration, so remove it after Features.
+            for branch in ["Features", "Products"] {
+                let path = format!(r"{MSI_USER_REGISTRATION}\{branch}\{product}");
+                add_key(traces, true, KEY_WOW64_64KEY, path);
+            }
+        }
+    }
 }
 
-fn recheck_msi_context(app: &App, path: &str, forced_context: Option<&str>) -> Result<(), String> {
-    let Some((sid, _)) = path
+fn recheck_msi_context(
+    app: &App,
+    user: bool,
+    path: &str,
+    forced_context: Option<&str>,
+) -> Result<(), String> {
+    let advertised_product = user
+        .then(|| path.strip_prefix(MSI_USER_REGISTRATION))
+        .flatten()
+        .and_then(|tail| {
+            tail.strip_prefix(r"\Products\")
+                .or_else(|| tail.strip_prefix(r"\Features\"))
+        });
+    let owner;
+    let sid = if let Some((sid, _)) = path
         .strip_prefix(MSI_USER_DATA)
         .and_then(|path| path.strip_prefix('\\'))
         .and_then(|path| path.split_once('\\'))
-    else {
+    {
+        sid
+    } else if advertised_product.is_some() {
+        owner = current_user_sid().ok_or("Could not verify the current Windows user.")?;
+        &owner
+    } else {
         return Ok(());
     };
     let Some(product) = packed_product_code(&app.key) else {
         return Err("The Windows Installer product code is invalid.".into());
     };
+    if advertised_product.is_some_and(|registered| !registered.eq_ignore_ascii_case(&product)) {
+        return Err("The Windows Installer registry entry belongs to another product.".into());
+    }
     if (forced_context == Some(sid)
         && app.current()
         && selected_msi_context(app).as_deref() == Some(sid))
@@ -1159,7 +1194,7 @@ impl Trace {
                 name,
                 expected,
             } => {
-                recheck_msi_context(app, path, forced_msi_context)?;
+                recheck_msi_context(app, *user, path, forced_msi_context)?;
                 let key = hive(*user)
                     .open_subkey_with_flags(path, KEY_QUERY_VALUE | KEY_SET_VALUE | view)
                     .map_err(|error| error.to_string())?;
@@ -1172,7 +1207,7 @@ impl Trace {
                 snapshot: expected,
                 default_checked,
             } => {
-                recheck_msi_context(app, path, forced_msi_context)?;
+                recheck_msi_context(app, *user, path, forced_msi_context)?;
                 let root = hive(*user);
                 if !default_checked {
                     let software =
