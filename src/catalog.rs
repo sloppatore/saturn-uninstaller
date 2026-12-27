@@ -234,6 +234,13 @@ fn installer_commands(key: &RegKey, product: &str, windows_installer: bool) -> (
     } else {
         value(key, "ModifyPath")
     };
+    if !modify.is_empty() && modify.eq_ignore_ascii_case(&uninstall) {
+        if modify.contains("/I{") {
+            uninstall = uninstall.replace("/I{", "/X{");
+        } else {
+            modify.clear();
+        }
+    }
     if uninstall.is_empty() && windows_installer && msi_product_groups(product).is_some() {
         uninstall = format!("msiexec /X{product}");
         if !no_modify && modify.is_empty() {
@@ -1156,6 +1163,24 @@ mod tests {
         assert!(find().unwrap().modify.is_empty());
         assert!(!entry.registration_matches(true));
         assert!(entry.registration_matches(false));
+        key.set_value("NoModify", &0u32).unwrap();
+        let maintenance = format!("MsiExec.exe /I{product}");
+        key.set_value("UninstallString", &maintenance).unwrap();
+        key.set_value("ModifyPath", &maintenance).unwrap();
+        let normalized = find().unwrap();
+        assert_eq!(normalized.command, format!("MsiExec.exe /X{product}"));
+        assert_eq!(normalized.modify, maintenance);
+        assert!(normalized.registration_matches(false));
+        assert!(normalized.registration_matches(true));
+        let remove = format!("MsiExec.exe /X{product}");
+        key.set_value("UninstallString", &remove).unwrap();
+        key.set_value("ModifyPath", &remove).unwrap();
+        let identical = find().unwrap();
+        assert!(identical.modify.is_empty());
+        assert!(identical.registration_matches(false));
+        assert!(!normalized.registration_matches(true));
+        key.delete_value("UninstallString").unwrap();
+        key.delete_value("ModifyPath").unwrap();
         key.set_value("WindowsInstaller", &0u32).unwrap();
         assert!(find().is_none());
         assert!(!entry.registration_matches(false));

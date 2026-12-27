@@ -612,6 +612,16 @@ impl Ui {
                             MB_ICONINFORMATION,
                         );
                     }
+                    Ok(WindowsRemovalRequired) => {
+                        if confirm(
+                            self.h,
+                            "Microsoft Edge refused command-line removal (code 532).\n\nOpen Windows Apps settings to use the Windows uninstall option?",
+                        ) {
+                            if let Err(error) = actions::open("ms-settings:appsfeatures") {
+                                message(self.h, &error, MB_ICONERROR);
+                            }
+                        }
+                    }
                     Ok(
                         Completed
                         | Cancelled
@@ -884,7 +894,7 @@ impl Ui {
                             &format!(
                                 "{}\n\n{}?",
                                 app.name,
-                                if modify { "Modify" } else { "Uninstall" }
+                                self.t(id).replace('&', "").trim_end_matches(['.', '…'])
                             ),
                         ) {
                             return;
@@ -1354,11 +1364,7 @@ impl Ui {
         fill(rect(0, bottom, w, h), bg);
         let total = self.rows.iter().map(|&i| self.apps[i].size).sum();
         let status = if self.job.is_some() || self.loading() {
-            if self.lang == 0 && self.loading() && self.store {
-                "Loading Microsoft Store apps...".into()
-            } else {
-                self.t(35).into()
-            }
+            self.t(35).into()
         } else {
             self.t(37)
                 .replace("%d", &self.rows.len().to_string())

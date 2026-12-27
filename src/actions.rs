@@ -155,18 +155,54 @@ pub fn browse(app: &App, id: usize) -> Result<(), String> {
 pub enum UninstallOutcome {
     Completed,
     StoreRemoved { family_absent: Result<bool, String> },
+    WindowsRemovalRequired,
     Cancelled,
     RestartRequired,
     RestartInitiated,
 }
-pub fn installer_outcome(code: Option<i32>) -> Result<UninstallOutcome, String> {
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallerError {
+    ExitCode(i32),
+    MissingExitCode,
+    Launch(String),
+}
+
+impl std::fmt::Display for InstallerError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExitCode(code) => write!(out, "Uninstaller exited with code {code}."),
+            Self::MissingExitCode => out.write_str("The uninstaller ended without an exit code."),
+            Self::Launch(message) => out.write_str(message),
+        }
+    }
+}
+
+pub fn installer_outcome(code: Option<i32>) -> Result<UninstallOutcome, InstallerError> {
     match code {
         Some(0) => Ok(UninstallOutcome::Completed),
         Some(1602 | 1223) => Ok(UninstallOutcome::Cancelled),
         Some(3010) => Ok(UninstallOutcome::RestartRequired),
         Some(1641) => Ok(UninstallOutcome::RestartInitiated),
-        Some(code) => Err(format!("Uninstaller exited with code {code}.")),
-        None => Err("The uninstaller ended without an exit code.".into()),
+        Some(code) => Err(InstallerError::ExitCode(code)),
+        None => Err(InstallerError::MissingExitCode),
+    }
+}
+
+pub(crate) fn app_installer_outcome(
+    app: &App,
+    modify: bool,
+    result: Result<UninstallOutcome, InstallerError>,
+) -> Result<UninstallOutcome, String> {
+    match result {
+        Err(InstallerError::ExitCode(532))
+            if !modify
+                && app.key.eq_ignore_ascii_case("Microsoft Edge")
+                && app.publisher.eq_ignore_ascii_case("Microsoft Corporation") =>
+        {
+            Ok(UninstallOutcome::WindowsRemovalRequired)
+        }
+        result => result.map_err(|error| error.to_string()),
     }
 }
 pub fn uninstall(app: &App, modify: bool) -> Result<UninstallOutcome, String> {
@@ -188,14 +224,18 @@ pub fn uninstall(app: &App, modify: bool) -> Result<UninstallOutcome, String> {
         return Err(format!("Uninstaller unavailable\n{file}"));
     }
     let params = installer_args(&file, args, modify);
-    run_installer(&file, &params, || app.registration_matches(modify))
+    app_installer_outcome(
+        app,
+        modify,
+        run_installer(&file, &params, || app.registration_matches(modify)),
+    )
 }
 
 pub fn run_installer(
     file: &str,
     params: &str,
     registration_still_matches: impl FnOnce() -> bool,
-) -> Result<UninstallOutcome, String> {
+) -> Result<UninstallOutcome, InstallerError> {
     let status = Command::new(file)
         .raw_arg(params)
         .status()
@@ -211,7 +251,7 @@ pub fn run_installer(
 pub(crate) fn finish_installer(
     status: io::Result<Option<i32>>,
     elevate: impl FnOnce() -> io::Result<Option<i32>>,
-) -> Result<UninstallOutcome, String> {
+) -> Result<UninstallOutcome, InstallerError> {
     let status = match status {
         Err(error) if error.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32) => elevate(),
         other => other,
@@ -221,7 +261,7 @@ pub(crate) fn finish_installer(
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED as i32) => {
             Ok(UninstallOutcome::Cancelled)
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(InstallerError::Launch(error.to_string())),
     }
 }
 

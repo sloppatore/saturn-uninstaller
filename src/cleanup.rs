@@ -514,7 +514,12 @@ fn partial_registry_path(
 ) -> Option<String> {
     let normalized = catalog::data_name(product);
     let mut matched = None;
-    for parent in root.enum_keys().flatten() {
+    let parents = (0..3).find_map(|_| {
+        let before = stamp(root).ok()?;
+        let names = root.enum_keys().collect::<io::Result<Vec<_>>>().ok()?;
+        (stamp(root).ok()? == before).then_some(names)
+    })?;
+    for parent in parents {
         if stop.load(Ordering::Relaxed) {
             return None;
         }
@@ -530,12 +535,13 @@ fn partial_registry_path(
         let Ok(info) = branch.query_info() else {
             continue;
         };
-        if info.sub_keys == 0 && info.values != 0 {
+        if info.sub_keys == 0 {
             if matched.replace(parent).is_some() {
                 return None;
             }
             continue;
         }
+        let mut child_match = false;
         for child in branch.enum_keys().flatten() {
             if stop.load(Ordering::Relaxed) {
                 return None;
@@ -544,12 +550,15 @@ fn partial_registry_path(
                 continue;
             }
             let path = format!(r"{parent}\{child}");
-            if !skip_software_branch(&path)
-                && checked_key(&branch, &child, view).is_ok()
-                && matched.replace(path).is_some()
-            {
-                return None;
+            if !skip_software_branch(&path) && checked_key(&branch, &child, view).is_ok() {
+                child_match = true;
+                if matched.replace(path).is_some() {
+                    return None;
+                }
             }
+        }
+        if !child_match && info.values != 0 && matched.replace(parent).is_some() {
+            return None;
         }
     }
     matched
@@ -583,6 +592,15 @@ fn add_registry_path_candidate(
     }
     if let Ok(key) = checked_key(root, &relative, view) {
         if let Ok(snapshot) = key_snapshot(&key, view) {
+            if snapshot.iter().any(|(path, _)| {
+                path.split('\\').any(|part| {
+                    other_names
+                        .iter()
+                        .any(|name| partial_registry_name(name, part))
+                })
+            }) {
+                return;
+            }
             traces.push(Trace::Key {
                 user,
                 view,
@@ -675,32 +693,46 @@ fn scan(
     }
     let scope = before_uninstall.or(location);
     if !products.is_empty() || scope.is_some() {
-        for (user, view) in REGISTRY_VIEWS {
-            if stop.load(Ordering::Relaxed) {
-                return traces;
-            }
-            if let Ok(root) = hive(user).open_subkey_with_flags("Software", KEY_READ | view) {
-                SoftwareScan {
-                    root_path: "Software",
-                    products: &products,
-                    scope: scope.as_ref(),
-                    user,
-                    view,
-                    stop,
-                }
-                .collect(&root, &mut traces);
-                if unique_title {
-                    add_registry_path_candidate(
-                        &mut traces,
-                        &root,
-                        app,
-                        &other_names,
-                        (user, view),
-                        stop,
-                    );
-                }
-            }
-        }
+        traces.extend(std::thread::scope(|threads| {
+            let workers = REGISTRY_VIEWS.map(|(user, view)| {
+                let products = &products;
+                let scope = scope.as_ref();
+                let other_names = &other_names;
+                threads.spawn(move || {
+                    let mut traces = Vec::new();
+                    if !stop.load(Ordering::Relaxed) {
+                        if let Ok(root) =
+                            hive(user).open_subkey_with_flags("Software", KEY_READ | view)
+                        {
+                            SoftwareScan {
+                                root_path: "Software",
+                                products,
+                                scope,
+                                user,
+                                view,
+                                stop,
+                            }
+                            .collect(&root, &mut traces);
+                            if unique_title {
+                                add_registry_path_candidate(
+                                    &mut traces,
+                                    &root,
+                                    app,
+                                    other_names,
+                                    (user, view),
+                                    stop,
+                                );
+                            }
+                        }
+                    }
+                    traces
+                })
+            });
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().expect("Registry scan worker failed"))
+                .collect::<Vec<_>>()
+        }));
     }
     if let Some(scope) = scope.as_ref().filter(|_| !stop.load(Ordering::Relaxed)) {
         add_app_paths(&mut traces, scope);
@@ -1092,7 +1124,11 @@ impl Trace {
                 path,
                 name,
                 ..
-            } => format!("{} · {}", registry_label(*user, *view, path), name),
+            } => format!(
+                "{} · {}",
+                registry_label(*user, *view, path),
+                if name.is_empty() { "(Default)" } else { name }
+            ),
         }
     }
 
@@ -1318,10 +1354,10 @@ fn dialog_template() -> Template {
     dword(&mut words, 0);
     dword(&mut words, WS_EX_DLGMODALFRAME);
     dword(&mut words, 0x02cc0048 | WS_POPUP | DS_CENTER as u32);
-    words.extend([5, 0, 0, 320, 153, 0, 0]);
+    words.extend([5, 0, 0, 360, 205, 0, 0]);
     string(&mut words, "Scanning");
-    words.extend([8, 400, 0x0100]);
-    string(&mut words, "MS Shell Dlg");
+    words.extend([9, 400, 0x0100]);
+    string(&mut words, "Segoe UI");
     let mut item = |style, bounds: [u16; 4], id, class: &str, title: &str| {
         if words.len() % 2 != 0 {
             word(&mut words, 0);
@@ -1337,35 +1373,35 @@ fn dialog_template() -> Template {
     };
     item(
         0x58818007,
-        [5, 26, 310, 103],
+        [8, 27, 344, 147],
         TREE as u32,
         "SysTreeView32",
         "",
     );
     item(
         WS_CHILD,
-        [5, 7, 310, 13],
+        [8, 8, 344, 12],
         BAR as u32,
         "msctls_progress32",
         "",
     );
     item(
         WS_CHILD | WS_VISIBLE,
-        [5, 8, 310, 12],
+        [8, 8, 344, 12],
         STATUS as u32,
         "Static",
         "",
     );
     item(
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
-        [211, 133, 50, 14],
+        [244, 181, 50, 16],
         FINISH as u32,
         "Button",
         locale::text(locale::Text::Finish),
     );
     item(
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
-        [265, 133, 50, 14],
+        [300, 181, 50, 16],
         IDCANCEL as u32,
         "Button",
         locale::text(locale::Text::Cancel),
@@ -1473,22 +1509,27 @@ unsafe fn populate_tree(tree: HWND, review: &mut Review) {
             true,
         )
     };
-    let mut entries = Vec::with_capacity(review.traces.len());
-    for trace in &review.traces {
+    let mut display = review
+        .traces
+        .iter()
+        .enumerate()
+        .map(|(index, trace)| (index, trace.label(&review.app)))
+        .collect::<Vec<_>>();
+    display.sort_by_cached_key(|(index, label)| {
+        (!review.traces[*index].file_system(), label.to_lowercase())
+    });
+    let mut entries = vec![(0 as HTREEITEM, 0 as HTREEITEM); review.traces.len()];
+    for (index, label) in display {
+        let trace = &review.traces[index];
         let parent = if trace.file_system() {
             file_group
         } else {
             registry_group
         };
-        entries.push((
+        entries[index] = (
             parent,
-            insert(
-                tree,
-                parent,
-                &trace.label(&review.app),
-                trace.checked_by_default(),
-            ),
-        ));
+            insert(tree, parent, &label, trace.checked_by_default()),
+        );
     }
     review.entries = entries;
     for group in [file_group, registry_group] {
@@ -1512,6 +1553,12 @@ unsafe extern "system" fn review_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             let tree = GetDlgItem(h, TREE);
             let style = GetWindowLongW(tree, GWL_STYLE);
             SetWindowLongW(tree, GWL_STYLE, style | TVS_CHECKBOXES as i32);
+            SendMessageW(
+                tree,
+                TVM_SETEXTENDEDSTYLE,
+                TVS_EX_DOUBLEBUFFER as _,
+                TVS_EX_DOUBLEBUFFER as _,
+            );
             if review.dark {
                 let dark = 1u32;
                 DwmSetWindowAttribute(h, 20, &dark as *const _ as _, 4);
@@ -2034,6 +2081,70 @@ mod tests {
         assert!(trace.remove(&app, None, &stop).errors.is_empty());
         assert!(vendor.open_subkey("Suite Words").is_err());
         assert!(vendor.open_subkey("Other Application").is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires a writable Windows user registry for a volatile fixture"]
+    fn registry_fallback_reviews_empty_keys_and_parent_settings() {
+        let view = KEY_WOW64_64KEY;
+        let software = hive(true)
+            .open_subkey_with_flags("Software", KEY_READ | KEY_WRITE | view)
+            .unwrap();
+        let fixture = format!("CanaryRegistrySettingsProbe{}", std::process::id());
+        let (vendor, disposition) = software
+            .create_subkey_with_options_flags(&fixture, REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap();
+        assert!(matches!(disposition, REG_CREATED_NEW_KEY));
+        let _owned = TestKey(&software, fixture.clone());
+        let app = App {
+            name: format!("{fixture} Desktop"),
+            ..App::default()
+        };
+        let stop = AtomicBool::new(false);
+        let collect = |other_names: &[String]| {
+            let mut traces = Vec::new();
+            add_registry_path_candidate(
+                &mut traces,
+                &software,
+                &app,
+                other_names,
+                (true, view),
+                &stop,
+            );
+            traces
+        };
+        let empty = collect(&[]);
+        assert_eq!(empty.len(), 1);
+        assert!(!empty[0].checked_by_default());
+        let settings = vendor
+            .create_subkey_with_options_flags("Preferences", REG_OPTION_VOLATILE, KEY_ALL_ACCESS)
+            .unwrap()
+            .0;
+        settings.set_value("Theme", &"Dark").unwrap();
+        assert!(collect(&[]).is_empty());
+        assert!(!empty[0].remove(&app, None, &stop).errors.is_empty());
+
+        vendor.set_value("Installed", &1u32).unwrap();
+        let parent = collect(&[]);
+        assert_eq!(parent.len(), 1);
+        assert!(!parent[0].checked_by_default());
+        assert!(parent[0].label(&app).ends_with(&fixture));
+        vendor
+            .create_subkey_with_options_flags(
+                "Unrelated Product",
+                REG_OPTION_VOLATILE,
+                KEY_ALL_ACCESS,
+            )
+            .unwrap();
+        assert!(collect(&[catalog::data_name("Unrelated Product")]).is_empty());
+        assert!(!parent[0].remove(&app, None, &stop).errors.is_empty());
+        assert!(vendor.open_subkey("Preferences").is_ok());
+        vendor.delete_subkey("Unrelated Product").unwrap();
+
+        let fresh = collect(&[]);
+        assert_eq!(fresh.len(), 1);
+        assert!(fresh[0].remove(&app, None, &stop).errors.is_empty());
+        assert!(software.open_subkey(&fixture).is_err());
     }
 
     #[test]

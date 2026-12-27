@@ -24,6 +24,8 @@ SlopCleaner highlights entries added or changed since the previous run. It saves
 
 SlopCleaner asks for Windows administrator approval when it starts so it can remove selected system-wide traces. Right-click an entry for its available actions. **Enter** asks for confirmation before starting the registered uninstaller or removing the current Windows user's Store package. SlopCleaner waits for a desktop uninstaller to exit before reviewing leftovers.
 
+If Microsoft Edge refuses command-line removal with exit code 532, SlopCleaner offers to open Windows Apps settings. This result is kept separate from normal uninstaller failures. Windows may restrict the available uninstall options.
+
 - **Remove Entry** deletes the selected uninstall registration. The program files stay on disk and the normal uninstall option may disappear.
 - **Force Removal** groups matching file system and registry items in one review window. Check the entries you want to delete permanently, then choose **Finish**. If Windows blocks deletion of a selected path, SlopCleaner can schedule it for the next restart and reports the number of paths queued.
 - Ctrl-click or Shift-click to select multiple desktop entries for these two actions. Each removal requires confirmation.
@@ -43,6 +45,8 @@ The Store view uses Windows PowerShell with the Appx module to read package meta
 ## How cleanup works
 
 After a desktop uninstaller succeeds and its registration disappears, SlopCleaner checks for matching folders, App Paths registrations, and values in Windows Installer's folder list. It scans Documents, local and roaming AppData, and ProgramData for product data. It searches the current-user and machine Software branches for matching keys and strings pointing into the installation folder, including Windows Rundll32 commands. A partial match is left unchecked for you to review. SlopCleaner checks for shared installations and verifies selected paths and registry entries before deletion. If the uninstaller fails and the registration is still current, you can choose to review possible leftovers.
+
+The three desktop registry views are scanned concurrently. The review sorts file system and registry paths for readability while keeping the removal order needed by Windows Installer. It can also offer empty matching registry keys and matching parent keys containing settings. Candidates containing another registered product are excluded. Partial candidates remain unchecked.
 
 For MSI applications, SlopCleaner can recover an entry from Windows Installer data when the standard uninstall registration is missing. It can also reconstruct a missing uninstall command from the product code. The review lists matching Installer UserData entries, per-user product and feature keys, and individual component values. Force Removal uses the installation context reported by Windows Installer. The review also checks for stale traces in contexts where the product is absent and verifies the context again before deletion. Other products' component values are kept.
 

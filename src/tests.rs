@@ -56,6 +56,18 @@ fn installer_process_waits_and_preserves_exit_code() {
     assert_eq!(run("/d /c exit 1602"), Ok(Cancelled));
     assert_eq!(run("/d /c exit 3010"), Ok(RestartRequired));
     assert!(run("/d /c exit 1603").is_err());
+    let mut edge = App {
+        key: "Microsoft Edge".into(),
+        publisher: "Microsoft Corporation".into(),
+        ..App::default()
+    };
+    assert_eq!(
+        actions::app_installer_outcome(&edge, false, run("/d /c exit 532")),
+        Ok(WindowsRemovalRequired)
+    );
+    assert!(actions::app_installer_outcome(&edge, true, run("/d /c exit 532")).is_err());
+    edge.key = "Microsoft EdgeWebView".into();
+    assert!(actions::app_installer_outcome(&edge, false, run("/d /c exit 532")).is_err());
 }
 
 #[test]
