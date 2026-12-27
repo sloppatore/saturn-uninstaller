@@ -1367,6 +1367,7 @@ fn remove_files(
 const TREE: i32 = 0x472;
 const BAR: i32 = 0x476;
 const STATUS: i32 = 0x480;
+const DETAIL: i32 = 0x481;
 const FINISH: i32 = 3;
 const TIMER: usize = 1;
 const USER_DATA: i32 = (2 * size_of::<isize>()) as i32;
@@ -1388,8 +1389,17 @@ fn dialog_template() -> Template {
     words.extend([1, 0xffff]);
     dword(&mut words, 0);
     dword(&mut words, WS_EX_DLGMODALFRAME);
-    dword(&mut words, 0x02cc0048 | WS_POPUP | DS_CENTER as u32);
-    words.extend([5, 0, 0, 360, 205, 0, 0]);
+    dword(
+        &mut words,
+        WS_POPUP
+            | WS_CAPTION
+            | WS_SYSMENU
+            | WS_CLIPCHILDREN
+            | DS_CENTER as u32
+            | DS_SETFONT as u32
+            | DS_FIXEDSYS as u32,
+    );
+    words.extend([6, 0, 0, 480, 292, 0, 0]);
     string(&mut words, "Scanning");
     words.extend([9, 400, 0x0100]);
     string(&mut words, "Segoe UI");
@@ -1411,35 +1421,46 @@ fn dialog_template() -> Template {
             | WS_VISIBLE
             | WS_TABSTOP
             | (TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS) as u32,
-        [8, 27, 344, 147],
+        [12, 36, 456, 184],
         TREE as u32,
         "SysTreeView32",
         "",
     );
     item(
         WS_CHILD,
-        [8, 8, 344, 12],
+        [12, 12, 456, 20],
         BAR as u32,
         "msctls_progress32",
         "",
     );
     item(
-        WS_CHILD | WS_VISIBLE,
-        [8, 8, 344, 12],
+        WS_CHILD | WS_VISIBLE | 0x80, // SS_NOPREFIX: paths may contain ampersands.
+        [12, 12, 456, 20],
         STATUS as u32,
         "Static",
         "",
     );
     item(
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_VSCROLL
+            | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+        [12, 228, 456, 29],
+        DETAIL as u32,
+        "Edit",
+        "Select an item to read or copy its full path.",
+    );
+    item(
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
-        [244, 181, 50, 16],
+        [338, 264, 62, 18],
         FINISH as u32,
         "Button",
         locale::text(locale::Text::Finish),
     );
     item(
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
-        [300, 181, 50, 16],
+        [406, 264, 62, 18],
         IDCANCEL as u32,
         "Button",
         locale::text(locale::Text::Cancel),
@@ -1614,8 +1635,40 @@ unsafe fn populate_tree(tree: HWND, review: &mut Review) {
     if first != 0 as HTREEITEM {
         SendMessageW(tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as _, first as _);
     }
+    // Rebuilding a TreeView does not clear its previous horizontal position.
+    // Always return to the group/checkbox column after a scan or verification.
+    SendMessageW(tree, WM_HSCROLL, SB_LEFT as _, 0);
     SendMessageW(tree, WM_SETREDRAW, 1, 0);
     InvalidateRect(tree, null(), 1);
+}
+
+fn completion_status(review: &Review) -> String {
+    let remaining = review.traces.len();
+    let mut status = if review.stop.load(Ordering::Relaxed) {
+        format!("Removal interrupted. {remaining} reviewed items remain.")
+    } else if review.errors.is_empty()
+        && remaining == 0
+        && review.progress == review.requested
+        && review.scheduled == 0
+    {
+        locale::text(locale::Text::AllRemoved).to_owned()
+    } else if !review.errors.is_empty() {
+        format!("Some items could not be removed. {remaining} reviewed items remain.")
+    } else {
+        format!("{remaining} reviewed items remain.")
+    };
+    if review.scheduled > 0 {
+        status.push_str(&format!(
+            " {} {} pending restart.",
+            review.scheduled,
+            if review.scheduled == 1 {
+                "path"
+            } else {
+                "paths"
+            }
+        ));
+    }
+    status
 }
 
 unsafe extern "system" fn review_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
@@ -1649,7 +1702,7 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
         SetWindowLongPtrW(h, USER_DATA, 0);
         return 0;
     }
-    if dialog.dark && matches!(msg, WM_CTLCOLORDLG | WM_CTLCOLORSTATIC) {
+    if dialog.dark && matches!(msg, WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT) {
         SetTextColor(w as HDC, rgb(239));
         SetBkColor(w as HDC, rgb(33));
         return dialog.brush as _;
@@ -1696,6 +1749,14 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
     match msg {
         WM_INITDIALOG => {
             let tree = GetDlgItem(h, TREE);
+            let font = SendMessageW(h, WM_GETFONT, 0, 0);
+            // TreeView font/row metrics must follow this dialog, rather than a
+            // process default or a font left selected by a themed paint pass.
+            SendMessageW(tree, WM_SETFONT, font as _, 0);
+            SendMessageW(GetDlgItem(h, DETAIL), WM_SETFONT, font as _, 0);
+            let mut row = rect(0, 0, 0, 14);
+            MapDialogRect(h, &mut row);
+            SendMessageW(tree, TVM_SETITEMHEIGHT, row.bottom as _, 0);
             let style = GetWindowLongW(tree, GWL_STYLE);
             SetWindowLongW(tree, GWL_STYLE, style | TVS_CHECKBOXES as i32);
             SendMessageW(
@@ -1710,6 +1771,11 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                 // Keep native dark scrollbars, with explicit custom-draw colors
                 // for labels so the theme cannot introduce light rectangles.
                 SetWindowTheme(tree, wide("DarkMode_Explorer").as_ptr(), null());
+                SetWindowTheme(
+                    GetDlgItem(h, DETAIL),
+                    wide("DarkMode_Explorer").as_ptr(),
+                    null(),
+                );
                 SetWindowLongW(
                     tree,
                     GWL_EXSTYLE,
@@ -1740,15 +1806,24 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
             SetTimer(h, TIMER, 80, None);
             1
         }
-        WM_NOTIFY
-            if l != 0
-                && review.scan_result.is_none()
-                && review.updates.is_none()
-                && !review.complete =>
-        {
+        WM_NOTIFY if l != 0 && review.scan_result.is_none() && review.updates.is_none() => {
             let header = &*(l as *const NMHDR);
             let tree = GetDlgItem(h, TREE);
-            if header.hwndFrom != tree || header.code != NM_RCLICK as u32 {
+            if header.hwndFrom != tree {
+                return 0;
+            }
+            if header.code == TVN_SELCHANGEDW {
+                let notification = &*(l as *const NMTREEVIEWW);
+                let text = review
+                    .entries
+                    .iter()
+                    .position(|&(_, item)| item == notification.itemNew.hItem)
+                    .map(|index| review.traces[index].label(&review.app))
+                    .unwrap_or_else(|| "Select an item to read or copy its full path.".into());
+                set_text(GetDlgItem(h, DETAIL), &text);
+                return 1;
+            }
+            if header.code != NM_RCLICK as u32 {
                 return 0;
             }
             let mut cursor = zeroed();
@@ -1874,6 +1949,10 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                             set_text(GetDlgItem(h, IDCANCEL), locale::text(locale::Text::Close));
                         } else {
                             set_text(status, locale::text(locale::Text::TracesFound));
+                            set_text(
+                                GetDlgItem(h, DETAIL),
+                                "Select an item to read or copy its full path.",
+                            );
                             populate_tree(GetDlgItem(h, TREE), &mut review);
                             EnableWindow(GetDlgItem(h, TREE), 1);
                             SetFocus(GetDlgItem(h, TREE));
@@ -1937,29 +2016,15 @@ unsafe fn review_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
                 set_text(h, &review.app.name);
                 ShowWindow(GetDlgItem(h, BAR), SW_HIDE);
                 ShowWindow(GetDlgItem(h, STATUS), SW_SHOW);
-                let mut status = if review.stop.load(Ordering::Relaxed) {
-                    "Removal stopped".to_owned()
-                } else if review.errors.is_empty()
-                    && review.traces.is_empty()
-                    && review.progress == review.requested
-                    && review.scheduled == 0
-                {
-                    locale::text(locale::Text::AllRemoved).to_owned()
-                } else if review.errors.is_empty() {
-                    format!("{} traces remain", review.traces.len())
-                } else {
-                    "Some traces could not be removed".to_owned()
-                };
-                if review.scheduled > 0 {
-                    status = if review.stop.load(Ordering::Relaxed) {
-                        format!("Removal stopped. {} pending restart.", review.scheduled)
-                    } else if review.errors.is_empty() {
-                        format!("{} scheduled for removal at restart.", review.scheduled)
+                set_text(GetDlgItem(h, STATUS), &completion_status(&review));
+                set_text(
+                    GetDlgItem(h, DETAIL),
+                    if review.traces.is_empty() {
+                        "No reviewed items remain."
                     } else {
-                        format!("{} pending restart. Some traces failed.", review.scheduled)
-                    };
-                }
-                set_text(GetDlgItem(h, STATUS), &status);
+                        "Select an item to read or copy its full path."
+                    },
+                );
                 EnableWindow(GetDlgItem(h, TREE), 1);
                 populate_tree(GetDlgItem(h, TREE), &mut review);
                 ShowWindow(GetDlgItem(h, FINISH), SW_HIDE);
@@ -2142,6 +2207,155 @@ mod tests {
         };
         assert_eq!(remaining.len(), 1);
         assert_eq!(verification_errors.len(), 1);
+    }
+
+    #[test]
+    fn interrupted_review_resets_scroll_and_keeps_complete_paths_readable() {
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS,
+            });
+            let traces = (0..80).map(|index| Trace::Key {
+                user: false,
+                view: KEY_WOW64_64KEY,
+                path: format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Saturn UI Fixture {index:02}\Long path for display regression only\{{12345678-ABCD-EFAB-CDEF-123456789012}}\Settings & Preferences"),
+                snapshot: Arc::new(Vec::new()),
+                default_checked: true,
+            }).collect::<Vec<_>>();
+            let (send, receive) = channel();
+            let dialog = ReviewDialog {
+                state: RefCell::new(Review {
+                    app: App {
+                        name: "Saturn Uninstaller - display test".into(),
+                        ..App::default()
+                    },
+                    forced_msi_context: None,
+                    traces: Vec::new(),
+                    entries: Vec::new(),
+                    scan_result: Some(receive),
+                    updates: None,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    errors: Vec::new(),
+                    progress: 0,
+                    scheduled: 0,
+                    requested: 0,
+                    complete: false,
+                }),
+                dark: true,
+                brush: CreateSolidBrush(rgb(33)),
+            };
+            let template = dialog_template();
+            let window = CreateDialogIndirectParamW(
+                GetModuleHandleW(null()),
+                template.0.as_ptr() as _,
+                null_mut(),
+                Some(review_proc),
+                &dialog as *const _ as _,
+            );
+            assert!(!window.is_null());
+            assert_eq!(
+                GetWindowLongW(window, GWL_STYLE) as u32 & WS_THICKFRAME,
+                0,
+                "A fixed review layout must not allow shrinking its controls out of view"
+            );
+            struct Window(HWND, HBRUSH);
+            impl Drop for Window {
+                fn drop(&mut self) {
+                    unsafe {
+                        DestroyWindow(self.0);
+                        DeleteObject(self.1);
+                    }
+                }
+            }
+            let _window = Window(window, dialog.brush);
+            send.send(traces.clone()).unwrap();
+            SendMessageW(window, WM_TIMER, TIMER, 0);
+            let tree = GetDlgItem(window, TREE);
+            let font = SendMessageW(tree, WM_GETFONT, 0, 0);
+            assert_eq!(font, SendMessageW(window, WM_GETFONT, 0, 0));
+            let dc = GetDC(tree);
+            let previous = SelectObject(dc, font as _);
+            let mut metrics: TEXTMETRICW = zeroed();
+            assert_ne!(GetTextMetricsW(dc, &mut metrics), 0);
+            SelectObject(dc, previous);
+            ReleaseDC(tree, dc);
+            assert!(SendMessageW(tree, TVM_GETITEMHEIGHT, 0, 0) >= (metrics.tmHeight + 4) as isize);
+            SendMessageW(tree, WM_HSCROLL, SB_RIGHT as _, 0);
+            assert!(
+                GetScrollPos(tree, SB_HORZ) > 0,
+                "Long paths need horizontal scrolling"
+            );
+            let (updates, receiver) = channel();
+            {
+                let mut state = dialog.state.borrow_mut();
+                state.requested = 80;
+                state.stop.store(true, Ordering::Relaxed);
+                state.updates = Some(receiver);
+            }
+            updates
+                .send(Update::Processed {
+                    label: "Simulated result; no files or registry keys were accessed".into(),
+                    result: Removal {
+                        scheduled: 2,
+                        errors: Vec::new(),
+                    },
+                })
+                .unwrap();
+            updates
+                .send(Update::Done {
+                    remaining: traces.clone(),
+                    verification_errors: Vec::new(),
+                })
+                .unwrap();
+            SendMessageW(window, WM_TIMER, TIMER, 0);
+            assert_eq!(
+                GetScrollPos(tree, SB_HORZ),
+                0,
+                "Completion must reveal group names and checkboxes"
+            );
+            let first = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as _, 0);
+            assert_eq!(
+                first,
+                SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as _, 0)
+            );
+            SendMessageW(tree, WM_VSCROLL, SB_BOTTOM as _, 0);
+            assert_ne!(
+                first,
+                SendMessageW(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as _, 0)
+            );
+            SendMessageW(tree, WM_VSCROLL, SB_TOP as _, 0);
+            let entry = dialog.state.borrow().entries[0].1;
+            SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as _, entry as _);
+            let detail = GetDlgItem(window, DETAIL);
+            let mut text = vec![0u16; GetWindowTextLengthW(detail) as usize + 1];
+            let length = GetWindowTextW(detail, text.as_mut_ptr(), text.len() as i32);
+            assert_eq!(
+                String::from_utf16_lossy(&text[..length as usize]),
+                traces[0].label(&App::default())
+            );
+            assert_eq!(
+                GetWindowLongW(detail, GWL_STYLE) as u32 & ES_READONLY as u32,
+                ES_READONLY as u32
+            );
+            let mut status = [0u16; 256];
+            let length = GetWindowTextW(
+                GetDlgItem(window, STATUS),
+                status.as_mut_ptr(),
+                status.len() as i32,
+            );
+            assert_eq!(
+                String::from_utf16_lossy(&status[..length as usize]),
+                "Removal interrupted. 80 reviewed items remain. 2 paths pending restart."
+            );
+            let dc = GetDC(detail);
+            assert_eq!(
+                SendMessageW(window, WM_CTLCOLORSTATIC, dc as _, detail as _),
+                dialog.brush as _
+            );
+            assert_eq!(GetBkColor(dc), rgb(33));
+            ReleaseDC(detail, dc);
+        }
     }
 
     #[test]
@@ -2767,7 +2981,7 @@ mod tests {
     fn template_has_extended_dialog_header_and_control_count() {
         let template = dialog_template();
         assert_eq!(template.0[0], 0xffff0001);
-        assert_eq!(template.0[4] & 0xffff, 5);
+        assert_eq!(template.0[4] & 0xffff, 6);
         assert_eq!(template.0.as_ptr() as usize % 4, 0);
     }
 
@@ -2859,7 +3073,7 @@ mod tests {
             let len = GetWindowTextW(GetDlgItem(h, STATUS), status.as_mut_ptr(), 128) as usize;
             assert_eq!(
                 String::from_utf16_lossy(&status[..len]),
-                "1 scheduled for removal at restart."
+                "2 reviewed items remain. 1 path pending restart."
             );
         }
     }
